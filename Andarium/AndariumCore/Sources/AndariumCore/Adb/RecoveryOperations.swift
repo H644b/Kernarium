@@ -202,7 +202,7 @@ public enum RecoveryLogReport {
             of: #"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#, with: "<address>", options: .regularExpression)
         result = DiagnosticRedaction.redact(result, containers: containers)
         return result.replacingOccurrences(
-            of: "(?<![0-9A-Za-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Za-z])",
+            of: "(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Za-z])",
             with: "<uuid>", options: .regularExpression)
     }
 }

@@ -371,7 +371,7 @@ struct SessionSettingsSheet: View {
         } header: {
             Text("Update")
         } footer: {
-            Text("Choose Apply update \u{203A} Apply from ADB on the Recovery screen first, then pick the .zip package.")
+            Text("Choose Apply update \u{203A} Apply from ADB on the Recovery screen first. The system image is read-only; packages can modify user data only.")
         }
         .id("recoveryUpdate")
     }
@@ -510,25 +510,43 @@ struct SessionSettingsSheet: View {
             Toggle(isOn: Binding(get: { session.adb }, set: { model.setAdbOverNetwork($0) })) {
                 HStack(spacing: 12) {
                     IconTile(symbol: "terminal.fill", color: session.adb ? .accentColor : .gray)
-                    Text("ADB over network")
+                    Text(recoverySession ? "ADB forwarding" : "ADB over network")
                 }
             }
             .disabled(!session.adb && !model.adbOverNetworkAvailable)
-            if session.adb {
-                if let address = session.adbAddress {
-                    connectCommand(
-                        "adb connect \(address):\(AdbNetworkBridge.defaultPort)",
-                        heading: "On a computer on the same network, run:")
-                } else {
-                    Text("Only apps on this device can connect until this device joins Wi-Fi.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 4)
+            if recoverySession {
+                Picker("Access", selection: Binding(
+                    get: { session.recoveryAdbScope },
+                    set: { model.setRecoveryAdbScope($0) })) {
+                    Text("USB (iproxy) & this device").tag(AdbBindScope.loopbackOnly)
+                    Text("Local network (less secure)").tag(AdbBindScope.allInterfaces)
                 }
-                // The listener is open to the device's own apps with or without Wi-Fi.
-                connectCommand(
-                    "adb connect 127.0.0.1:\(AdbNetworkBridge.defaultPort)",
-                    heading: "In an app on this device, run:")
+                .accessibilityIdentifier("settings-recovery-adb-scope")
+            }
+            if session.adb {
+                if recoverySession, session.recoveryAdbScope == .loopbackOnly {
+                    connectCommand(
+                        "iproxy \(AdbNetworkBridge.defaultPort) \(AdbNetworkBridge.defaultPort)",
+                        heading: "Over USB from a computer, run:")
+                    connectCommand(
+                        "adb connect 127.0.0.1:\(AdbNetworkBridge.defaultPort)",
+                        heading: "Then connect (or run on this device):")
+                } else {
+                    if let address = session.adbAddress {
+                        connectCommand(
+                            "adb connect \(address):\(AdbNetworkBridge.defaultPort)",
+                            heading: "On a computer on the same network, run:")
+                    } else {
+                        Text("Only apps on this device can connect until this device joins Wi-Fi.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(.vertical, 4)
+                    }
+                    // The listener is open to the device's own apps with or without Wi-Fi.
+                    connectCommand(
+                        "adb connect 127.0.0.1:\(AdbNetworkBridge.defaultPort)",
+                        heading: "In an app on this device, run:")
+                }
             }
         } header: {
             Text("Developer")
@@ -536,10 +554,11 @@ struct SessionSettingsSheet: View {
             if let problem = session.adbProblem {
                 Text(problem).foregroundStyle(.red)
             } else if recoverySession {
-                if session.adb {
-                    Text("Recovery accepts adb connections without an on-screen prompt while this is on. This turns off when Recovery restarts or stops.")
+                if session.recoveryAdbScope == .loopbackOnly {
+                    Text("Listens on 127.0.0.1 only. Connect over USB with iproxy, or from an app on this device. Turns off when Recovery restarts or stops.")
                 } else {
-                    Text("Lets a computer on your network, or an app on this device, connect to Recovery with adb.")
+                    Text("Less secure: any device on the same network can connect to Recovery without an on-screen confirmation prompt. Use USB (iproxy) instead on untrusted networks. Turns off when Recovery restarts or stops.")
+                        .foregroundStyle(.orange)
                 }
             } else if session.adb {
                 Text("Android asks before a new computer or app connects. This turns off when Android stops or USB debugging goes off.")

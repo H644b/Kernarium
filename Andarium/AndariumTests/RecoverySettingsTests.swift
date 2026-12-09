@@ -45,20 +45,39 @@ struct RecoverySettingsTests {
         driver.debugging = nil
 
         #expect(model.adbOverNetworkAvailable)
+        #expect(model.session.recoveryAdbScope == .loopbackOnly)
         model.setAdbOverNetwork(true)
         #expect(model.session.adb)
         #expect(driver.lastAdbAuthenticatedWithHostKey)
+        #expect(driver.lastAdbLoopbackOnly)
+        #expect(model.session.adbAddress == nil)
+
+        // Switching to allInterfaces restarts on LAN while keeping host-key auth.
+        model.setRecoveryAdbScope(.allInterfaces)
+        #expect(model.session.adb)
+        #expect(driver.lastAdbAuthenticatedWithHostKey)
+        #expect(!driver.lastAdbLoopbackOnly)
         #expect(model.session.adbAddress == "192.0.2.23")
 
+        // Switching back to loopbackOnly closes LAN connections and drops adbAddress.
+        model.setRecoveryAdbScope(.loopbackOnly)
+        #expect(model.session.adb)
+        #expect(driver.lastAdbLoopbackOnly)
+        #expect(model.session.adbAddress == nil)
+
+        // Re-enable allInterfaces then verify restart resets both adb and scope.
+        model.setRecoveryAdbScope(.allInterfaces)
         model.restart()
         #expect(!model.session.adb)
         #expect(model.session.adbAddress == nil)
+        #expect(model.session.recoveryAdbScope == .loopbackOnly)
 
         model.finishBoot(.normal)
         model.session.usbDebugging = true
         model.setAdbOverNetwork(true)
         #expect(model.session.adb)
         #expect(!driver.lastAdbAuthenticatedWithHostKey)
+        #expect(!driver.lastAdbLoopbackOnly)
 
         model.runEnded(RunEnd(result: 0), uptimeSeconds: 10)
         #expect(!model.session.adb)

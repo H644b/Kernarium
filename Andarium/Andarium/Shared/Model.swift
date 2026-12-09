@@ -59,6 +59,9 @@ enum GuestScreen: Equatable {
 final class SessionState {
     /// ADB over network is on: the listener runs.
     var adb = false
+    /// In Recovery, whether ADB forwarding binds to `127.0.0.1` only (USB `iproxy`
+    /// & this device) or all IPv4 interfaces (`0.0.0.0`). Defaults to loopback-only.
+    var recoveryAdbScope: AdbBindScope = .loopbackOnly
     /// The device's address on the local network while `adb` is on; nil
     /// without one.
     var adbAddress: String?
@@ -1971,8 +1974,9 @@ final class AppModel {
         default: return
         }
         guard !session.adb, adbOverNetworkAvailable else { return }
+        let loopbackOnly = isRecovery && session.recoveryAdbScope == .loopbackOnly
         do {
-            try driver?.startAdbOverNetwork(authenticateWithHostKey: isRecovery)
+            try driver?.startAdbOverNetwork(authenticateWithHostKey: isRecovery, loopbackOnly: loopbackOnly)
         } catch {
             session.adbProblem = AdbNetworkMessages.cannotStart(error)
             return
@@ -1980,9 +1984,24 @@ final class AppModel {
         withAnimation(.snappy) {
             session.adb = true
             session.adbProblem = nil
-            session.adbAddress = driver?.localNetworkAddress() ?? (driver == nil ? SessionState.previewAddress : nil)
+            session.adbAddress = loopbackOnly
+                ? nil
+                : (driver?.localNetworkAddress() ?? (driver == nil ? SessionState.previewAddress : nil))
         }
         watchAdbOverNetwork()
+    }
+
+    /// Switches Recovery's ADB forwarding between loopback-only (`127.0.0.1`)
+    /// and local network (`0.0.0.0`), restarting any active listener so the
+    /// bind address and existing connections update immediately.
+    func setRecoveryAdbScope(_ scope: AdbBindScope) {
+        guard session.recoveryAdbScope != scope else { return }
+        let wasOn = session.adb
+        if wasOn { stopAdbOverNetwork() }
+        session.recoveryAdbScope = scope
+        if wasOn, case .running(.recovery) = phase {
+            setAdbOverNetwork(true)
+        }
     }
 
     /// The listener ended on its own, which iOS can do to a listening socket
@@ -2020,6 +2039,7 @@ final class AppModel {
     /// holds for the next one.
     private func endAdbOverNetwork() {
         stopAdbOverNetwork()
+        session.recoveryAdbScope = .loopbackOnly
         session.usbDebugging = nil
         session.storageReady = nil
         session.adbProblem = nil
@@ -2030,6 +2050,10 @@ final class AppModel {
     /// The preview keeps the one it was given.
     func refreshAdbAddress() {
         guard session.adb, let driver else { return }
+        if case .running(.recovery) = phase, session.recoveryAdbScope == .loopbackOnly {
+            if session.adbAddress != nil { session.adbAddress = nil }
+            return
+        }
         let address = driver.localNetworkAddress()
         if session.adbAddress != address { session.adbAddress = address }
     }

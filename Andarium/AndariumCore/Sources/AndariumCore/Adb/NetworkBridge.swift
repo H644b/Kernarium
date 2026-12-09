@@ -10,6 +10,14 @@ public protocol GuestStreamOpener: Sendable {
     func openStream() throws -> Int32
 }
 
+/// Which local interfaces the ADB listener binds to.
+public enum AdbBindScope: Equatable, Hashable, Sendable, CaseIterable {
+    /// Bind to `127.0.0.1` only (USB tunnels such as `iproxy` and on-device apps).
+    case loopbackOnly
+    /// Bind to `0.0.0.0` (every IPv4 interface on the local network).
+    case allInterfaces
+}
+
 /// ADB over the network: a listener on the device's network addresses whose
 /// every accepted connection is joined to a fresh stream to the guest's adbd.
 /// The bridge copies bytes both ways and understands none of them, so the
@@ -68,6 +76,8 @@ public final class AdbNetworkBridge: @unchecked Sendable {
     /// exchange with the guest using Andarium's key before forwarding bytes
     /// between the peer and the guest.
     private var guestSigner: (any AdbSigner)?
+    /// Which interfaces new listeners bind to (`127.0.0.1` vs `0.0.0.0`).
+    private var bindScope: AdbBindScope = .allInterfaces
     /// The accept loop of the current listener is alive. It ends on its own
     /// when the listener fails (iOS can end a listening socket while the
     /// application is suspended), and `start()` then opens it again.
@@ -137,6 +147,12 @@ public final class AdbNetworkBridge: @unchecked Sendable {
         lock.withLock { guestSigner = signer }
     }
 
+    /// Configures whether future listeners bind only to `127.0.0.1` or to every
+    /// IPv4 interface (`0.0.0.0`).
+    public func setBindScope(_ scope: AdbBindScope) {
+        lock.withLock { bindScope = scope }
+    }
+
     /// The listener is open: started, not stopped, and not ended by a
     /// failure of its own. A listener that failed before accepting anyone
     /// still counts while its loss waits out the pause (`reopenDelay`) before
@@ -161,7 +177,7 @@ public final class AdbNetworkBridge: @unchecked Sendable {
             } else if futileListeners > Self.pacedReopens {
                 throw AdbError.io(lastFailure)
             }
-            let listener = try Self.makeListener(port: running ? boundPort : port)
+            let listener = try Self.makeListener(port: running ? boundPort : port, scope: bindScope)
             var pipeEnds: [Int32] = [-1, -1]
             guard pipe(&pipeEnds) == 0 else {
                 let code = errno
@@ -250,7 +266,7 @@ public final class AdbNetworkBridge: @unchecked Sendable {
 
     // MARK: Listener
 
-    private static func makeListener(port: UInt16) throws -> Int32 {
+    private static func makeListener(port: UInt16, scope: AdbBindScope) throws -> Int32 {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AdbError.io(errno) }
         var on: Int32 = 1
@@ -260,7 +276,8 @@ public final class AdbNetworkBridge: @unchecked Sendable {
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = port.bigEndian
-        address.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+        let hostAddress = scope == .loopbackOnly ? INADDR_LOOPBACK : INADDR_ANY
+        address.sin_addr = in_addr(s_addr: hostAddress.bigEndian)
         let bound = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))

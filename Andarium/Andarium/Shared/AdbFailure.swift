@@ -121,13 +121,16 @@ nonisolated enum AdbNetworkMessages {
 /// Recovery-specific failure wording.
 nonisolated enum RecoveryMessages {
     static func presented(_ error: Error, activity: AdbActivity) -> Error {
+        if error is CancellationError { return error }
+        if let cocoa = error as? CocoaError, cocoa.code == .userCancelled { return CancellationError() }
         if let sideload = error as? AdbSideloadError {
             return AdbFailure(message: message(for: sideload))
         }
         if let recovery = error as? RecoveryOperationError {
             return AdbFailure(message: message(for: recovery))
         }
-        return AdbOperationRunner.presented(error, activity: activity)
+        guard let adb = error as? AdbError else { return error }
+        return adb == .cancelled ? CancellationError() : AdbFailure(adb, activity: activity)
     }
 
     static func message(for error: AdbSideloadError) -> String {

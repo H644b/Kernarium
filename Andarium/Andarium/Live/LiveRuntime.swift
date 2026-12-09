@@ -1383,19 +1383,21 @@ final class LiveRuntime: RuntimeDriver {
             Task { @MainActor in self?.model?.reopenAdbListenerIfLost() }
         })
 
-    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws {
+    func startAdbOverNetwork(authenticateWithHostKey: Bool, loopbackOnly: Bool) throws {
         if authenticateWithHostKey {
             guard let signer = adbIdentity?.signer else { throw AdbError.keyRejected }
             network.setGuestSigner(signer)
         } else {
             network.setGuestSigner(nil)
         }
+        network.setBindScope(loopbackOnly ? .loopbackOnly : .allInterfaces)
         try network.start()
     }
 
     func stopAdbOverNetwork() {
         network.stop()
         network.setGuestSigner(nil)
+        network.setBindScope(.allInterfaces)
     }
 
     var adbListening: Bool { network.isListening }

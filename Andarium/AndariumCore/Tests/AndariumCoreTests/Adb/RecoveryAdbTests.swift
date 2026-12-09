@@ -197,6 +197,52 @@ struct RecoveryAdbTests {
         #expect(challenge.payload == token)
     }
 
+    private func openConnection(transport: any AdbTransport) throws -> AdbConnection {
+        let connection = AdbConnection(transport: transport)
+        try connection.handshake(signer: nil)
+        return connection
+    }
+
+    @Test func loopbackOnlyScopeAcceptsLoopbackAndRefusesLanAddress() throws {
+        let token = Data(repeating: 0x3C, count: 20)
+        let signer = StubAdbSigner(signature: Data("SIG:".utf8))
+        let guest = LoopbackGuest { fd in
+            guard let cnxn = readAdbMessage(from: fd), cnxn.command == AdbWire.cnxn else { return }
+            _ = LoopbackGuest.writeAll(
+                fd, AdbMessage(command: AdbWire.auth, arg0: AdbWire.authToken, payload: token).encoded())
+            guard let auth = readAdbMessage(from: fd), auth.command == AdbWire.auth else { return }
+            _ = LoopbackGuest.writeAll(
+                fd,
+                AdbMessage(
+                    command: AdbWire.cnxn, arg0: AdbWire.version, arg1: 1 << 20,
+                    payload: Data("recovery::\0".utf8)
+                ).encoded())
+        }
+
+        let bridge = AdbNetworkBridge(port: 0, opener: guest)
+        bridge.setGuestSigner(signer)
+        bridge.setBindScope(.loopbackOnly)
+        let port = try bridge.start()
+        defer { bridge.stop() }
+
+        let local = try Computer(port: port)
+        #expect(local.send(AdbMessage(
+            command: AdbWire.cnxn, arg0: AdbWire.version, arg1: 1 << 20,
+            payload: Data("host::\0".utf8)).encoded()))
+        let reply = try #require(readAdbMessage(from: local.fd))
+        #expect(reply.command == AdbWire.cnxn)
+
+        if let lan = LanAddress.current(), lan != "127.0.0.1" {
+            let networkOrder = inet_addr(lan)
+            if networkOrder != INADDR_NONE {
+                let hostOrder = UInt32(bigEndian: networkOrder)
+                #expect(throws: (any Error).self) {
+                    _ = try Computer(port: port, address: hostOrder)
+                }
+            }
+        }
+    }
+
     // MARK: - AdbSideload
 
     private func makeTestZip(size: Int) throws -> (url: URL, data: Data) {
@@ -238,7 +284,7 @@ struct RecoveryAdbTests {
         ])
         defer { adbd.shutdown() }
 
-        let connection = try AdbConnection.open(transport: adbd.client, timeout: .seconds(10))
+        let connection = try openConnection(transport: adbd.client)
         var reports: [(Int64, Int64)] = []
         try AdbSideload.send(at: url, on: connection) { sent, total in
             reports.append((sent, total))
@@ -263,7 +309,7 @@ struct RecoveryAdbTests {
         ])
         defer { adbd.shutdown() }
 
-        let connection = try AdbConnection.open(transport: adbd.client, timeout: .seconds(10))
+        let connection = try openConnection(transport: adbd.client)
         #expect(throws: AdbSideloadError.verificationOrInstallFailed) {
             try AdbSideload.send(at: url, on: connection)
         }
@@ -300,7 +346,7 @@ struct RecoveryAdbTests {
         let transport = DescriptorTransport(descriptor: fd)
         defer { transport.shutdown() }
 
-        let connection = try AdbConnection.open(transport: transport, timeout: .seconds(10))
+        let connection = try openConnection(transport: transport)
         #expect(throws: AdbSideloadError.notInSideloadMode) {
             try AdbSideload.send(at: url, on: connection)
         }
@@ -315,7 +361,7 @@ struct RecoveryAdbTests {
         ])
         defer { adbd.shutdown() }
 
-        let connection = try AdbConnection.open(transport: adbd.client, timeout: .seconds(10))
+        let connection = try openConnection(transport: adbd.client)
         try RecoveryRebootTarget.reboot(.system, on: connection)
         try RecoveryRebootTarget.reboot(.recovery, on: connection)
         #expect(adbd.servicesOpened == ["reboot:", "reboot:recovery"])
@@ -335,7 +381,7 @@ struct RecoveryAdbTests {
         let transport = DescriptorTransport(descriptor: fd)
         defer { transport.shutdown() }
 
-        let connection = try AdbConnection.open(transport: transport, timeout: .seconds(10))
+        let connection = try openConnection(transport: transport)
         #expect(throws: RecoveryOperationError.sideloadActive) {
             try RecoveryPowerOff.powerOff(on: connection)
         }
@@ -352,8 +398,8 @@ struct RecoveryAdbTests {
         let identifiers = GuestIdentifiers(
             serial: "SECRET12345",
             adbKey: "QAAAABBBBBCCCCCDDDD",
-            timeZones: ["America/New_York"],
             hardwareAddresses: [[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]],
+            timeZones: ["America/New_York"],
             bluetoothSalts: []
         )
         let report = RecoveryLogReport.text(

@@ -239,7 +239,8 @@ protocol RuntimeDriver: AnyObject, OldAppsSource, AndroidAppsSource {
     /// addresses. When `authenticateWithHostKey` is true (Recovery mode),
     /// incoming connections perform host-key authentication against the
     /// guest's `adbd` so external clients can connect without a prompt.
-    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws
+    /// When `loopbackOnly` is true, the listener binds `127.0.0.1` only.
+    func startAdbOverNetwork(authenticateWithHostKey: Bool, loopbackOnly: Bool) throws
     /// Closes the listener and every computer's connection through it.
     func stopAdbOverNetwork()
     /// The listener is open. It is not after it ended on its own (iOS can end
@@ -358,8 +359,11 @@ extension RuntimeDriver {
     /// A driver with no thermal session tells Android nothing either way.
     func setHeatLimit(_ on: Bool) {}
     func backgroundModeChanged() {}
-    /// Convenience overload defaulting `authenticateWithHostKey` to false.
-    func startAdbOverNetwork() throws { try startAdbOverNetwork(authenticateWithHostKey: false) }
+    /// Convenience overloads defaulting `authenticateWithHostKey` / `loopbackOnly` to false.
+    func startAdbOverNetwork() throws { try startAdbOverNetwork(authenticateWithHostKey: false, loopbackOnly: false) }
+    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws {
+        try startAdbOverNetwork(authenticateWithHostKey: authenticateWithHostKey, loopbackOnly: false)
+    }
     func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
         throw CancellationError()
     }

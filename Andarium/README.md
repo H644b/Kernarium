@@ -1114,8 +1114,9 @@ channel reads at most once
   `sideload-host:<size>:65536`), Recovery (`Reboot to Android`, `Reboot to
   Recovery`, `Power off`, `Force stop…` with confirmation), Stats (`CPU`,
   `Memory`, `VRAM`, `Show on screen`, omitting `Frame rate`), Side keys
-  opacity, Pointer (`Use the pointer as touch`), Developer (`ADB over
-  network`), and Diagnostics (`Send feedback`, `Save recovery log…`).
+  opacity, Pointer (`Use the pointer as touch`), Developer (`ADB forwarding`,
+  defaulting to loopback-only for USB `iproxy` with an opt-in local-network
+  choice), and Diagnostics (`Send feedback`, `Save recovery log…`).
 - **Time zone.** Every start gives the guest the host's zone
   (`GuestTimeZone`, the boot request's `android_time_zone`); the system image
   applies it unless the guest's user chose a zone
@@ -2142,25 +2143,26 @@ is on. `AndariumCore/Adb` speaks the protocol.
   then.
 - **ADB over network** is off at every run and never persisted, and is
   available while the guest's USB debugging is on or in Recovery
-  (`mode == .recovery`). `AdbNetworkBridge` listens on IPv4 TCP 5555 and
+  (`mode == .recovery`). `AdbNetworkBridge` listens on TCP 5555 and
   relays each client to a fresh vsock stream, serving at most 8 at once. In a
-  normal session with USB debugging on, it relays raw adb bytes so the guest's
-  adbd authenticates the client and Android asks to allow each new key; in
-  Recovery (or when transparent host-key auth is used), it authenticates
-  clients transparently on `vsock:5555` using the guest's RSA key (and passes
-  `CNXN` directly through to `minadbd` in `Apply from ADB` sideload mode)
-  without requiring USB debugging or on-screen key confirmation. Every
-  client is served alike wherever it connects from: a computer on the network,
-  and a process of the device itself (another application, or adb on the same
-  Mac when Andarium runs on that Mac) through 127.0.0.1 or the device's own
-  address; `::1` is not served. A client is answered only while Android runs,
-  which is while Andarium is in the foreground. A listener that ends on its
-  own (iOS can end a listening socket while the application is suspended) is
-  opened again when Andarium is active and the guest awake, never for a run
-  that has ended, keeping the connections already made, and one that ends
-  before accepting anyone is opened again three times at most, a second
-  apart, whatever else asks for a listener meanwhile; when it cannot be, the
-  switch goes off and says why.
+  normal session with USB debugging on, it listens on IPv4 `0.0.0.0:5555` and
+  relays raw adb bytes so the guest's adbd authenticates the client and Android
+  asks to allow each new key. In Recovery (`ADB forwarding`), it authenticates
+  clients on `vsock:5555` using the guest's RSA key (and passes `CNXN`
+  directly through to `minadbd` in `Apply from ADB` sideload mode) without
+  requiring USB debugging or an on-screen key confirmation; Recovery defaults
+  to loopback-only (`127.0.0.1:5555`, for USB `iproxy` and on-device apps)
+  with an opt-in local-network choice (`0.0.0.0:5555`) that warns peers on the
+  network need no confirmation and resets to loopback-only on restart or
+  stop. Every client is served alike wherever it connects from (`::1` is not
+  served). A client is answered only while the guest runs, which is while
+  Andarium is in the foreground. A listener that ends on its own (iOS can end
+  a listening socket while the application is suspended) is opened again when
+  Andarium is active and the guest awake, never for a run that has ended,
+  keeping the connections already made, and one that ends before accepting
+  anyone is opened again three times at most, a second apart, whatever else asks
+  for a listener meanwhile; when it cannot be, the switch goes off and says
+  why.
   iOS asks for Local Network access once, through
   `NSLocalNetworkUsageDescription`. Nothing listens before the toggle.
 - **Privacy.** The adb features add no required-reason API beyond the

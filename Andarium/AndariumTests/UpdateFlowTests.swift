@@ -424,9 +424,11 @@ final class StubDriver: RuntimeDriver {
     lazy var textMessageNotice = TextMessageNotice(
         directory: URL(fileURLWithPath: "/instance"), files: noticeFiles)
     var lastAdbAuthenticatedWithHostKey = false
-    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws {
+    var lastAdbLoopbackOnly = false
+    func startAdbOverNetwork(authenticateWithHostKey: Bool, loopbackOnly: Bool) throws {
         if let startError { throw startError }
         lastAdbAuthenticatedWithHostKey = authenticateWithHostKey
+        lastAdbLoopbackOnly = loopbackOnly
         listening = true
         starts += 1
     }
@@ -482,7 +484,9 @@ final class StubDriver: RuntimeDriver {
     func reopenAdbOverNetwork() throws -> Bool {
         guard guestAwake else { return false }
         return try run.whileLive {
-            try startAdbOverNetwork()
+            try startAdbOverNetwork(
+                authenticateWithHostKey: lastAdbAuthenticatedWithHostKey,
+                loopbackOnly: lastAdbLoopbackOnly)
             return true
         } ?? false
     }
