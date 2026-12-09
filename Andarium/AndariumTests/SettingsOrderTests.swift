@@ -22,11 +22,14 @@ struct SettingsOrderTests {
     /// order Settings draws the sections.
     private enum Row: String, CaseIterable {
         case install = "Install APK"
+        case sideload = "Sideload ZIP"
         case files = "Internal storage"
+        case recoveryReboot = "Reboot to Android"
         case stats = "CPU"
         case performance = "When hot"
         case developer = "ADB over network"
         case diagnostics = "Create bug report"
+        case recoveryLog = "Save recovery log"
     }
 
     private func model(
@@ -212,11 +215,16 @@ struct SettingsOrderTests {
         }
     }
 
-    /// Recovery runs no adb: neither section, nor the developer options and
-    /// the diagnostics, are offered, as before.
-    @Test func recoveryOffersNoneOfThem() async throws {
+    /// Recovery offers Sideload ZIP, Recovery actions, Stats (without Frame
+    /// rate), Developer (ADB over network), and Save recovery log, while
+    /// omitting Install APK, file browser, Performance, and Create bug report.
+    @Test func recoveryOffersRecoverySectionsInOrder() async throws {
         let order = try await rows(of: model(mode: .recovery))
-        #expect(order == [.stats], "Settings draws \(order)")
+        #expect(
+            order == [.sideload, .recoveryReboot, .stats, .developer, .recoveryLog],
+            "Settings draws \(order)")
+        let labels = try await settled(of: model(mode: .recovery)).map(\.label)
+        #expect(!labels.contains { $0.contains("Frame rate") }, "Recovery omits Frame rate: \(labels)")
     }
 
     // MARK: Performance

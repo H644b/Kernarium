@@ -1294,6 +1294,24 @@ final class LiveRuntime: RuntimeDriver {
         await operations.storageReady()
     }
 
+    // MARK: Recovery operations
+
+    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
+        try await operations.sideloadPackage(at: url, update: update)
+    }
+
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws {
+        try await operations.rebootFromRecovery(to: target)
+    }
+
+    func powerOffFromRecovery() async throws {
+        try await operations.powerOffFromRecovery()
+    }
+
+    func recoveryGuestLogs() async -> RecoveryGuestLogs {
+        await operations.recoveryGuestLogs()
+    }
+
     // MARK: Old app compatibility
 
     /// The image's `kernarium_oldapp` command, over the application's own adb channel.
@@ -1365,12 +1383,19 @@ final class LiveRuntime: RuntimeDriver {
             Task { @MainActor in self?.model?.reopenAdbListenerIfLost() }
         })
 
-    func startAdbOverNetwork() throws {
+    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws {
+        if authenticateWithHostKey {
+            guard let signer = adbIdentity?.signer else { throw AdbError.keyRejected }
+            network.setGuestSigner(signer)
+        } else {
+            network.setGuestSigner(nil)
+        }
         try network.start()
     }
 
     func stopAdbOverNetwork() {
         network.stop()
+        network.setGuestSigner(nil)
     }
 
     var adbListening: Bool { network.isListening }

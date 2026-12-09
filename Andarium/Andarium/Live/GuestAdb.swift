@@ -422,4 +422,91 @@ nonisolated struct AdbGuestOperations: Sendable {
             }
         }
     }
+
+    // MARK: Recovery
+
+    /// Streams a `.zip` package to Recovery's `minadbd` (`Apply from ADB`).
+    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
+        let coordinator = FileCoordinatorBox()
+        let name = url.lastPathComponent
+        do {
+            try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(10),
+                onCancel: { coordinator.cancel() }
+            ) { session in
+                var result: Result<Void, Error> = .success(())
+                var coordinationError: NSError?
+                update(BusyUpdate(detail: String(localized: "Getting the file\u{2026}")))
+                coordinator.current.coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+                    result = Result {
+                        let size = try AdbSideload.inspectPackage(at: readable)
+                        update(BusyUpdate(detail: "\(name) \u{00B7} \(Formats.size(bytes: size))"))
+                        let throttle = ProgressThrottle { sent, total in
+                            let fraction = total > 0 ? Double(sent) / Double(total) : 1
+                            update(BusyUpdate(progress: fraction))
+                        }
+                        try session.run { connection in
+                            session.watchdog.arm(idle: .seconds(120), overall: .seconds(30 * 60))
+                            try AdbSideload.send(
+                                at: readable, on: connection,
+                                progress: { sent, total in throttle.report(UInt64(max(0, sent)), UInt64(max(1, total))) },
+                                touch: { session.watchdog.touch() })
+                        }
+                    }
+                }
+                if let coordinationError { throw coordinationError }
+                try result.get()
+            }
+        } catch {
+            throw RecoveryMessages.presented(error, activity: .sideloadPackage)
+        }
+    }
+
+    /// Asks Recovery to reboot to Android or back into Recovery.
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws {
+        do {
+            try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(10)
+            ) { session in
+                try session.run { connection in
+                    session.watchdog.arm(idle: .seconds(15), overall: .seconds(15))
+                    try RecoveryRebootTarget.reboot(target, on: connection)
+                }
+            }
+        } catch {
+            throw RecoveryMessages.presented(error, activity: .recoveryControl)
+        }
+    }
+
+    /// Asks Recovery to power off via ADB shell.
+    func powerOffFromRecovery() async throws {
+        do {
+            try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(10)
+            ) { session in
+                try session.run { connection in
+                    session.watchdog.arm(idle: .seconds(15), overall: .seconds(15))
+                    try RecoveryPowerOff.powerOff(on: connection)
+                }
+            }
+        } catch {
+            throw RecoveryMessages.presented(error, activity: .recoveryControl)
+        }
+    }
+
+    /// Best-effort read of Recovery's logs over ADB shell.
+    func recoveryGuestLogs() async -> RecoveryGuestLogs {
+        do {
+            return try await AdbOperationRunner.run(
+                identity: identity, clock: clock, connector: connector, connectLimit: .seconds(4)
+            ) { session in
+                try session.run { connection in
+                    session.watchdog.arm(idle: .seconds(8), overall: .seconds(8))
+                    return RecoveryGuestLogs.collect(on: connection)
+                }
+            }
+        } catch {
+            return RecoveryGuestLogs()
+        }
+    }
 }

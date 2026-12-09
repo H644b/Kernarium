@@ -22,6 +22,7 @@ struct SessionSettingsSheet: View {
     @State private var copied: String?
     @State private var copyReset: Task<Void, Never>?
     @State private var confirmingStop = false
+    @State private var confirmingForceStop = false
     @State private var filesBarInset: CGFloat = 0
     @State private var filesBarHeight: CGFloat = 0
     @State private var detent: PresentationDetent
@@ -40,6 +41,8 @@ struct SessionSettingsSheet: View {
             ScrollViewReader { proxy in
                 List {
                     if offersInstall { apps }
+                    if offersRecoverySideload { recoveryUpdate }
+                    if offersRecoveryActions { recoveryControls }
                     if normalSession, model.capabilities.guestFiles, model.fileBrowser != nil { files }
                     if model.capabilities.statistics { stats(session) }
                     sideKeys
@@ -49,8 +52,11 @@ struct SessionSettingsSheet: View {
                     if let probe = model.inputProbe { inputProbe(probe) }
                     if normalSession, model.capabilities.adbOverNetwork || model.capabilities.textMessages {
                         developer(session)
+                    } else if recoverySession, model.capabilities.adbOverNetwork {
+                        adbOverNetwork(session)
                     }
                     if normalSession, model.capabilities.bugReport { diagnostics }
+                    if recoverySession, offersRecoveryDiagnostics { recoveryDiagnostics }
                     if normalSession, model.capabilities.screenReader { accessibility(session) }
                     background
                 }
@@ -130,6 +136,15 @@ struct SessionSettingsSheet: View {
             }
             Button("Keep Going", role: .cancel) {}
         }
+        .confirmationDialog("Force stop Recovery?", isPresented: $confirmingForceStop, titleVisibility: .visible) {
+            Button("Force Stop", role: .destructive) {
+                dismiss()
+                model.forceStopRecovery()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Stops the virtual machine at once. An update that is writing to disk may be left unfinished.")
+        }
         // A browser wants the room.
         .onChange(of: model.fileBrowser?.browsing) { _, browsing in
             if browsing == true { detent = .large }
@@ -143,14 +158,18 @@ struct SessionSettingsSheet: View {
         .presentationBackground(Color(.systemGroupedBackground))
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         // The picker takes a copy of the file (`CopyDocumentPicker`).
-        .documentCopyPicker(isPresented: $importing, types: InstallRefusal.pickerTypes) { result in
+        .documentCopyPicker(isPresented: $importing, types: recoverySession ? [.zip] : InstallRefusal.pickerTypes) { result in
             switch result {
             case .success(let picked):
                 guard let url = picked.urls.first else { return }
-                model.installPicked(url, staged: picked.folder)
+                if recoverySession {
+                    model.sideloadPicked(url, staged: picked.folder)
+                } else {
+                    model.installPicked(url, staged: picked.folder)
+                }
                 dismiss()
             case .failure(let error):
-                model.documentPickerFailed(error, title: AppModel.installFailure)
+                model.documentPickerFailed(error, title: recoverySession ? AppModel.sideloadFailure : AppModel.installFailure)
             }
         }
     }
@@ -169,9 +188,13 @@ struct SessionSettingsSheet: View {
         }
     }
 
-    /// Recovery runs no adb: its operations are for a normal session.
     private var normalSession: Bool {
         if case .running(.normal) = model.phase { return true }
+        return false
+    }
+
+    private var recoverySession: Bool {
+        if case .running(.recovery) = model.phase { return true }
         return false
     }
 
@@ -180,6 +203,25 @@ struct SessionSettingsSheet: View {
     private var offersInstall: Bool {
         guard case .running(let mode) = model.phase else { return false }
         return model.capabilities.offersApkInstall(in: mode)
+    }
+
+    private var offersRecoverySideload: Bool {
+        guard case .running(let mode) = model.phase else { return false }
+        return model.capabilities.offersRecoverySideload(in: mode)
+    }
+
+    private var offersRecoveryActions: Bool {
+        guard case .running(let mode) = model.phase else { return false }
+        return model.capabilities.offersRecoveryActions(in: mode)
+    }
+
+    private var offersRecoveryLog: Bool {
+        guard case .running(let mode) = model.phase else { return false }
+        return model.capabilities.offersRecoveryLog(in: mode)
+    }
+
+    private var offersRecoveryDiagnostics: Bool {
+        offersRecoveryLog || model.offersSendFeedback
     }
 
     // MARK: Background
@@ -305,6 +347,114 @@ struct SessionSettingsSheet: View {
         .id("diagnostics")
     }
 
+    // MARK: Recovery
+
+    private var recoveryUpdate: some View {
+        Section {
+            Button {
+                importing = true
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "arrow.down.doc.fill")
+                    Text("Sideload ZIP\u{2026}")
+                        .foregroundStyle(Color.accentColor)
+                        .layoutPriority(1)
+                    Spacer(minLength: 0)
+                    Text("From Files")
+                        .font(.subheadline)
+                        .foregroundStyle(Color(.secondaryLabel))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+            }
+            .accessibilityIdentifier("settings-sideload-zip")
+        } header: {
+            Text("Update")
+        } footer: {
+            Text("Choose Apply update \u{203A} Apply from ADB on the Recovery screen first, then pick the .zip package.")
+        }
+        .id("recoveryUpdate")
+    }
+
+    private var recoveryControls: some View {
+        Section("Recovery") {
+            Button {
+                dismiss()
+                model.rebootRecovery(to: .system)
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "arrow.clockwise")
+                    Text("Reboot to Android")
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                }
+            }
+            .accessibilityIdentifier("settings-recovery-reboot-system")
+
+            Button {
+                dismiss()
+                model.rebootRecovery(to: .recovery)
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "arrow.counterclockwise", color: .orange)
+                    Text("Reboot to Recovery")
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                }
+            }
+            .accessibilityIdentifier("settings-recovery-reboot-recovery")
+
+            Button {
+                dismiss()
+                model.powerOffRecovery()
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "power", color: .secondary)
+                    Text("Power off")
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
+                }
+            }
+            .accessibilityIdentifier("settings-recovery-power-off")
+
+            Button(role: .destructive) {
+                confirmingForceStop = true
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "xmark.octagon.fill", color: .red)
+                    Text("Force stop\u{2026}")
+                        .foregroundStyle(Color.red)
+                    Spacer()
+                }
+            }
+            .accessibilityIdentifier("settings-recovery-force-stop")
+        }
+        .id("recovery")
+    }
+
+    private var recoveryDiagnostics: some View {
+        Section("Diagnostics") {
+            #if FEEDBACK_MAIL
+            if model.feedbackAddress != nil { SendFeedbackEntrance() }
+            #endif
+            if offersRecoveryLog {
+                Button {
+                    dismiss()
+                    model.saveRecoveryLog()
+                } label: {
+                    HStack(spacing: 12) {
+                        IconTile(symbol: "doc.text.magnifyingglass")
+                        Text("Save recovery log\u{2026}")
+                            .foregroundStyle(Color.accentColor)
+                        Spacer()
+                    }
+                }
+                .accessibilityIdentifier("settings-save-recovery-log")
+            }
+        }
+        .id("diagnostics")
+    }
+
     // MARK: Apps
 
     private var apps: some View {
@@ -385,6 +535,12 @@ struct SessionSettingsSheet: View {
         } footer: {
             if let problem = session.adbProblem {
                 Text(problem).foregroundStyle(.red)
+            } else if recoverySession {
+                if session.adb {
+                    Text("Recovery accepts adb connections without an on-screen prompt while this is on. This turns off when Recovery restarts or stops.")
+                } else {
+                    Text("Lets a computer on your network, or an app on this device, connect to Recovery with adb.")
+                }
             } else if session.adb {
                 Text("Android asks before a new computer or app connects. This turns off when Android stops or USB debugging goes off.")
             } else if !model.adbOverNetworkAvailable {
@@ -551,10 +707,12 @@ struct SessionSettingsSheet: View {
             } label: {
                 rowLabel("VRAM", symbol: "cube")
             }
-            LabeledContent {
-                value(session.readout.fpsText)
-            } label: {
-                rowLabel("Frame rate", symbol: "speedometer")
+            if !recoverySession {
+                LabeledContent {
+                    value(session.readout.fpsText)
+                } label: {
+                    rowLabel("Frame rate", symbol: "speedometer")
+                }
             }
             Toggle(isOn: $session.showStats.animation(.snappy)) {
                 rowLabel("Show on screen", symbol: "rectangle.topthird.inset.filled")

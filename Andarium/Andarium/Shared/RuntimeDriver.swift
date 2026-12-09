@@ -236,9 +236,10 @@ protocol RuntimeDriver: AnyObject, OldAppsSource, AndroidAppsSource {
     /// Opens Android's Accessibility page on the guest's screen.
     func openAccessibilitySettings() async throws
     /// Opens the listener of ADB over the network on the device's network
-    /// addresses. Throws when it cannot (`AdbError.io(EADDRINUSE)` for a
-    /// port in use).
-    func startAdbOverNetwork() throws
+    /// addresses. When `authenticateWithHostKey` is true (Recovery mode),
+    /// incoming connections perform host-key authentication against the
+    /// guest's `adbd` so external clients can connect without a prompt.
+    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws
     /// Closes the listener and every computer's connection through it.
     func stopAdbOverNetwork()
     /// The listener is open. It is not after it ended on its own (iOS can end
@@ -330,6 +331,14 @@ protocol RuntimeDriver: AnyObject, OldAppsSource, AndroidAppsSource {
     /// The guest's shell, for the short questions about the Magisk app; nil
     /// when there is none to ask.
     var guestShell: (any GuestShell)? { get }
+    /// Streams a `.zip` package to Recovery's `minadbd` (`Apply from ADB`).
+    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws
+    /// Asks Recovery to reboot to Android or back into Recovery.
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws
+    /// Asks Recovery to power off via ADB shell.
+    func powerOffFromRecovery() async throws
+    /// Reads Recovery's diagnostic logs over ADB shell when available.
+    func recoveryGuestLogs() async -> RecoveryGuestLogs
 }
 
 extension RuntimeDriver {
@@ -349,6 +358,14 @@ extension RuntimeDriver {
     /// A driver with no thermal session tells Android nothing either way.
     func setHeatLimit(_ on: Bool) {}
     func backgroundModeChanged() {}
+    /// Convenience overload defaulting `authenticateWithHostKey` to false.
+    func startAdbOverNetwork() throws { try startAdbOverNetwork(authenticateWithHostKey: false) }
+    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
+        throw CancellationError()
+    }
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws { throw CancellationError() }
+    func powerOffFromRecovery() async throws { throw CancellationError() }
+    func recoveryGuestLogs() async -> RecoveryGuestLogs { RecoveryGuestLogs() }
     /// A driver with no release to read has no root to offer.
     var rootRelease: RootRelease? { nil }
     var rootApkURL: URL? { nil }

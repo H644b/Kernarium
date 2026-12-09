@@ -34,7 +34,26 @@ struct CapabilitiesTests {
     @Test func thePreviewPretendsToDoEverything() {
         let preview = Capabilities.preview
         #expect(preview.bugReport && preview.apkInstall && preview.adbOverNetwork && preview.guestFiles && preview.textMessages)
+        #expect(preview.recoverySideload && preview.recoveryActions && preview.recoveryLog)
         #expect(preview.statistics)
         #expect(preview.screenReader)
+    }
+
+    @Test func recoveryOptionsAreOfferedInRecoveryModeWhenEnabled() {
+        let device = Capabilities.device
+        #expect(device.offersRecoverySideload(in: .recovery))
+        #expect(device.offersRecoveryActions(in: .recovery))
+        #expect(device.offersRecoveryLog(in: .recovery))
+        #expect(!device.offersRecoverySideload(in: .normal))
+        #expect(!device.offersRecoveryActions(in: .normal))
+        #expect(!device.offersRecoveryLog(in: .normal))
+
+        var disabled = device
+        disabled.recoverySideload = false
+        disabled.recoveryActions = false
+        disabled.recoveryLog = false
+        #expect(!disabled.offersRecoverySideload(in: .recovery))
+        #expect(!disabled.offersRecoveryActions(in: .recovery))
+        #expect(!disabled.offersRecoveryLog(in: .recovery))
     }
 }

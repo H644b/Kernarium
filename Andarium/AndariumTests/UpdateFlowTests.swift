@@ -423,8 +423,10 @@ final class StubDriver: RuntimeDriver {
     var noticeFiles = RecordingNoticeFiles()
     lazy var textMessageNotice = TextMessageNotice(
         directory: URL(fileURLWithPath: "/instance"), files: noticeFiles)
-    func startAdbOverNetwork() throws {
+    var lastAdbAuthenticatedWithHostKey = false
+    func startAdbOverNetwork(authenticateWithHostKey: Bool) throws {
         if let startError { throw startError }
+        lastAdbAuthenticatedWithHostKey = authenticateWithHostKey
         listening = true
         starts += 1
     }
@@ -433,6 +435,33 @@ final class StubDriver: RuntimeDriver {
         stops += 1
         closedComputers += connectedComputers
         connectedComputers = 0
+    }
+    /// Recovery operations as the stub plays them.
+    var sideloadError: Error?
+    private(set) var sideloadURLs: [URL] = []
+    var rebootError: Error?
+    private(set) var recoveryReboots: [RecoveryRebootTarget] = []
+    var powerOffError: Error?
+    private(set) var recoveryPowerOffs = 0
+    var recoveryLogs = RecoveryGuestLogs(
+        commandLine: "console=ttyAMA0 androidboot.slot_suffix=_a",
+        lastInstall: "/cache/recovery/last_install",
+        recoveryLog: "[   1.00] recovery starting")
+    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
+        sideloadURLs.append(url)
+        if let sideloadError { throw sideloadError }
+        update(BusyUpdate(progress: 1))
+    }
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws {
+        recoveryReboots.append(target)
+        if let rebootError { throw rebootError }
+    }
+    func powerOffFromRecovery() async throws {
+        recoveryPowerOffs += 1
+        if let powerOffError { throw powerOffError }
+    }
+    func recoveryGuestLogs() async -> RecoveryGuestLogs {
+        recoveryLogs
     }
     func localNetworkAddress() -> String? { address }
     /// Runs after the model has read whether the listener is open: the last

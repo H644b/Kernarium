@@ -1107,7 +1107,15 @@ channel reads at most once
   console (`ConsoleScanner.recoveryStartedCount`) makes the session a recovery
   session, as the launch's recovery mode does, whatever the start was: `adb
   reboot recovery`, the recovery image's own menu, Android's rescue after
-  failed boots. The recovery's reboot is a restart into a normal session.
+  failed boots. The recovery's reboot is a restart into a normal session. In
+  Recovery, the side keys show `Settings` without `Back` or `Home` across
+  `SideKeysOverlay`, `KeyRail`, and `KeyDeck`. `SessionSettingsSheet` offers
+  seven sections: Update (`Sideload ZIP…` from Files over AOSP
+  `sideload-host:<size>:65536`), Recovery (`Reboot to Android`, `Reboot to
+  Recovery`, `Power off`, `Force stop…` with confirmation), Stats (`CPU`,
+  `Memory`, `VRAM`, `Show on screen`, omitting `Frame rate`), Side keys
+  opacity, Pointer (`Use the pointer as touch`), Developer (`ADB over
+  network`), and Diagnostics (`Send feedback`, `Save recovery log…`).
 - **Time zone.** Every start gives the guest the host's zone
   (`GuestTimeZone`, the boot request's `android_time_zone`); the system image
   applies it unless the guest's user chose a zone
@@ -1817,7 +1825,8 @@ channel reads at most once
   runs (`StatsSampling.isWanted`). Memory is the guest's in use against its
   size, and VRAM the host GPU's usage against the guest's budget
   ([`docs/graphics.md`](../docs/graphics.md#device-memory-budget)), a dash
-  without one; each has a bar of its share, orange from 90%. The readings go
+  without one; each has a bar of its share, orange from 90%. Recovery omits
+  `Frame rate`. The readings go
   on every second, but one reaches the views only when it draws something
   other than they show (`StatsPublishGate`, `Readout.Drawn`: the figures as
   written, the bars to a thousandth and the sparkline's slots), so a steady
@@ -2132,10 +2141,15 @@ is on. `AndariumCore/Adb` speaks the protocol.
   standard folder (`InternalStorage`); nothing is imported or exported before
   then.
 - **ADB over network** is off at every run and never persisted, and is
-  available only while the guest's USB debugging is on. `AdbNetworkBridge`
-  listens on IPv4 TCP 5555 and relays each client to a fresh vsock stream,
-  serving at most 8 at once; it understands no byte of adb, so the guest's adbd
-  authenticates the client and Android asks to allow each new key. Every
+  available while the guest's USB debugging is on or in Recovery
+  (`mode == .recovery`). `AdbNetworkBridge` listens on IPv4 TCP 5555 and
+  relays each client to a fresh vsock stream, serving at most 8 at once. In a
+  normal session with USB debugging on, it relays raw adb bytes so the guest's
+  adbd authenticates the client and Android asks to allow each new key; in
+  Recovery (or when transparent host-key auth is used), it authenticates
+  clients transparently on `vsock:5555` using the guest's RSA key (and passes
+  `CNXN` directly through to `minadbd` in `Apply from ADB` sideload mode)
+  without requiring USB debugging or on-screen key confirmation. Every
   client is served alike wherever it connects from: a computer on the network,
   and a process of the device itself (another application, or adb on the same
   Mac when Andarium runs on that Mac) through 127.0.0.1 or the device's own

@@ -24,10 +24,17 @@ public struct Capabilities: Equatable, Sendable {
     /// The session's Settings can turn TalkBack, Android's screen reader, on
     /// and off.
     public var screenReader: Bool
+    /// Recovery's Settings can sideload a .zip package over minadbd.
+    public var recoverySideload: Bool
+    /// Recovery's Settings can reboot to Android or Recovery, or power off.
+    public var recoveryActions: Bool
+    /// Recovery's Settings can collect and share Recovery's log.
+    public var recoveryLog: Bool
 
     public init(
         adbOverNetwork: Bool, apkInstall: Bool, bugReport: Bool, statistics: Bool, guestFiles: Bool,
-        textMessages: Bool, screenReader: Bool
+        textMessages: Bool, screenReader: Bool, recoverySideload: Bool = true, recoveryActions: Bool = true,
+        recoveryLog: Bool = true
     ) {
         self.adbOverNetwork = adbOverNetwork
         self.apkInstall = apkInstall
@@ -36,13 +43,31 @@ public struct Capabilities: Equatable, Sendable {
         self.guestFiles = guestFiles
         self.textMessages = textMessages
         self.screenReader = screenReader
+        self.recoverySideload = recoverySideload
+        self.recoveryActions = recoveryActions
+        self.recoveryLog = recoveryLog
     }
 
     /// Whether a session started in `mode` can offer Install APK: Settings has
     /// the row, and the side keys' tip says where it is, in a normal session
-    /// of a runtime that installs apps. Recovery runs no adb.
+    /// of a runtime that installs apps.
     public func offersApkInstall(in mode: StartMode) -> Bool {
         mode == .normal && apkInstall
+    }
+
+    /// Whether Recovery's Settings can offer Sideload ZIP.
+    public func offersRecoverySideload(in mode: StartMode) -> Bool {
+        mode == .recovery && recoverySideload
+    }
+
+    /// Whether Recovery's Settings can offer reboot and power-off actions.
+    public func offersRecoveryActions(in mode: StartMode) -> Bool {
+        mode == .recovery && recoveryActions
+    }
+
+    /// Whether Recovery's Settings can offer saving Recovery's log.
+    public func offersRecoveryLog(in mode: StartMode) -> Bool {
+        mode == .recovery && recoveryLog
     }
 
     /// Everything the mock runtime pretends to do.

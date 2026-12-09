@@ -56,10 +56,18 @@ public final class AdbNetworkBridge: @unchecked Sendable {
     static let pacedReopens = 3
     static let defaultReopenDelay: TimeInterval = 1
 
+    /// Time limit for one host-key handshake step when Recovery authenticates
+    /// incoming adb peers with Andarium's key.
+    private static let handshakeTimeoutMilliseconds: Int32 = 15_000
+
     /// Guards the state below. A report that waits its turn waits on it, and
     /// every change of the listener or a stop wakes that wait.
     private let lock = NSCondition()
     private var running = false
+    /// When set (in Recovery), the bridge performs the initial CNXN/AUTH
+    /// exchange with the guest using Andarium's key before forwarding bytes
+    /// between the peer and the guest.
+    private var guestSigner: (any AdbSigner)?
     /// The accept loop of the current listener is alive. It ends on its own
     /// when the listener fails (iOS can end a listening socket while the
     /// application is suspended), and `start()` then opens it again.
@@ -120,6 +128,14 @@ public final class AdbNetworkBridge: @unchecked Sendable {
     public var peerCount: Int { lock.withLock { links.count } }
 
     public var isRunning: Bool { lock.withLock { running } }
+
+    /// Configures whether accepted connections authenticate to the guest with
+    /// `signer` during the initial ADB handshake (used in Recovery, where
+    /// there is no on-screen prompt and `/data` is unmounted), or nil for raw
+    /// byte pass-through.
+    public func setGuestSigner(_ signer: (any AdbSigner)?) {
+        lock.withLock { guestSigner = signer }
+    }
 
     /// The listener is open: started, not stopped, and not ended by a
     /// failure of its own. A listener that failed before accepting anyone
@@ -410,12 +426,102 @@ public final class AdbNetworkBridge: @unchecked Sendable {
             finish(link, closing: guest)
             return
         }
+        if let signer = lock.withLock({ guestSigner }) {
+            guard Self.authenticateGuest(peer: link.peer, guest: guest, signer: signer, link: link) else {
+                link.abort()
+                finish(link, closing: nil)
+                return
+            }
+        }
+        guard link.beginPumping() else {
+            finish(link, closing: nil)
+            return
+        }
         spawn(name: "andarium-adb-guest") { [self] in
             pump(from: guest, to: link.peer, link: link)
             if link.pumpEnded() { finish(link, closing: nil) }
         }
         pump(from: link.peer, to: guest, link: link)
         if link.pumpEnded() { finish(link, closing: nil) }
+    }
+
+    private static func authenticateGuest(
+        peer: Int32, guest: Int32, signer: any AdbSigner, link: Link
+    ) -> Bool {
+        guard let peerConnect = readMessage(from: peer, link: link),
+              peerConnect.command == AdbWire.cnxn,
+              writeAll(peerConnect.encoded(includingChecksum: true), to: guest, link: link)
+        else { return false }
+
+        guard let reply = readMessage(from: guest, link: link) else { return false }
+        switch reply.command {
+        case AdbWire.cnxn:
+            // minadbd in sideload mode answers CNXN directly without AUTH.
+            return writeAll(reply.encoded(includingChecksum: true), to: peer, link: link)
+        case AdbWire.auth where reply.arg0 == AdbWire.authToken:
+            guard let signature = try? signer.sign(token: reply.payload) else { return false }
+            let authReply = AdbMessage(command: AdbWire.auth, arg0: AdbWire.authSignature, payload: signature)
+            guard writeAll(authReply.encoded(includingChecksum: true), to: guest, link: link),
+                  let connected = readMessage(from: guest, link: link),
+                  connected.command == AdbWire.cnxn
+            else { return false }
+            return writeAll(connected.encoded(includingChecksum: true), to: peer, link: link)
+        default:
+            return false
+        }
+    }
+
+    private static func readMessage(from fd: Int32, link: Link) -> AdbMessage? {
+        guard let headerBytes = readExactly(AdbWire.headerSize, from: fd, link: link),
+              let header = try? AdbMessage.Header(headerBytes)
+        else { return nil }
+        let payload: Data
+        if header.length > 0 {
+            guard let body = readExactly(header.length, from: fd, link: link) else { return nil }
+            payload = body
+        } else {
+            payload = Data()
+        }
+        return AdbMessage(command: header.command, arg0: header.arg0, arg1: header.arg1, payload: payload)
+    }
+
+    private static func readExactly(_ count: Int, from fd: Int32, link: Link) -> Data? {
+        var buffer = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            guard link.wait(for: fd, events: Int16(POLLIN), timeoutMilliseconds: handshakeTimeoutMilliseconds) else {
+                return nil
+            }
+            let got = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress! + offset, count - offset) }
+            if got > 0 {
+                offset += got
+            } else if got == 0 {
+                return nil
+            } else if errno == EINTR || errno == EAGAIN {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return Data(buffer)
+    }
+
+    private static func writeAll(_ data: Data, to fd: Int32, link: Link) -> Bool {
+        var done = 0
+        while done < data.count {
+            let wrote = data.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + done, data.count - done) }
+            if wrote > 0 {
+                done += wrote
+            } else if wrote < 0 && errno == EINTR {
+                continue
+            } else if wrote < 0 && errno == EAGAIN {
+                guard link.wait(for: fd, events: Int16(POLLOUT), timeoutMilliseconds: handshakeTimeoutMilliseconds)
+                else { return false }
+            } else {
+                return false
+            }
+        }
+        return true
     }
 
     private func pump(from source: Int32, to sink: Int32, link: Link) {
@@ -509,6 +615,15 @@ public final class AdbNetworkBridge: @unchecked Sendable {
             lock.withLock {
                 guard !aborted else { return false }
                 self.guest = guest
+                return true
+            }
+        }
+
+        /// Starts the two directional pumps once any initial handshake has
+        /// finished; false when the connection was aborted meanwhile.
+        func beginPumping() -> Bool {
+            lock.withLock {
+                guard !aborted else { return false }
                 pumpsRunning = 2
                 return true
             }
@@ -516,17 +631,19 @@ public final class AdbNetworkBridge: @unchecked Sendable {
 
         /// Waits until `descriptor` has one of `events` (or has ended, which
         /// the next read or write reports); false when the connection was
-        /// aborted meanwhile.
-        func wait(for descriptor: Int32, events: Int16) -> Bool {
+        /// aborted meanwhile or `timeoutMilliseconds` elapsed.
+        func wait(for descriptor: Int32, events: Int16, timeoutMilliseconds: Int32 = -1) -> Bool {
             var fds = [
                 pollfd(fd: wakeReader, events: Int16(POLLIN), revents: 0),
                 pollfd(fd: descriptor, events: events, revents: 0),
             ]
             while true {
-                if poll(&fds, 2, -1) < 0 {
+                let ready = poll(&fds, 2, timeoutMilliseconds)
+                if ready < 0 {
                     if errno == EINTR { continue }
                     return false
                 }
+                if ready == 0 { return false }
                 if fds[0].revents != 0 { return false }
                 if fds[1].revents & Int16(POLLNVAL) != 0 { return false }
                 if fds[1].revents != 0 { return true }
