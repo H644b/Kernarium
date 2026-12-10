@@ -203,7 +203,7 @@ struct RecoveryAdbTests {
         return connection
     }
 
-    @Test func loopbackOnlyScopeAcceptsLoopbackAndRefusesLanAddress() throws {
+    @Test func loopbackOnlyScopeBindsLoopbackAndAcceptsLoopback() throws {
         let token = Data(repeating: 0x3C, count: 20)
         let signer = StubAdbSigner(signature: Data("SIG:".utf8))
         let guest = LoopbackGuest { fd in
@@ -225,6 +225,8 @@ struct RecoveryAdbTests {
         let port = try bridge.start()
         defer { bridge.stop() }
 
+        #expect(bridge.boundAddress == INADDR_LOOPBACK)
+
         let local = try Computer(port: port)
         #expect(local.send(AdbMessage(
             command: AdbWire.cnxn, arg0: AdbWire.version, arg1: 1 << 20,
@@ -232,104 +234,45 @@ struct RecoveryAdbTests {
         let reply = try #require(readAdbMessage(from: local.fd))
         #expect(reply.command == AdbWire.cnxn)
 
-        if let lan = LanAddress.current(), lan != "127.0.0.1" {
-            let networkOrder = inet_addr(lan)
-            if networkOrder != INADDR_NONE {
-                let hostOrder = UInt32(bigEndian: networkOrder)
-                #expect(throws: (any Error).self) {
-                    _ = try Computer(port: port, address: hostOrder)
-                }
-            }
+        bridge.stop()
+        bridge.setBindScope(.allInterfaces)
+        _ = try bridge.start()
+        #expect(bridge.boundAddress == INADDR_ANY)
+    }
+
+    @Test(.enabled(if: LanAddress.current() != nil, "the machine has no local network address"))
+    func loopbackOnlyScopeRefusesLanAddress() throws {
+        let guest = LoopbackGuest(handler: LoopbackGuest.echo)
+        let bridge = AdbNetworkBridge(port: 0, opener: guest)
+        bridge.setBindScope(.loopbackOnly)
+        let port = try bridge.start()
+        defer { bridge.stop() }
+
+        let lan = try #require(LanAddress.current())
+        let networkOrder = inet_addr(lan)
+        #expect(networkOrder != INADDR_NONE)
+        let hostOrder = UInt32(bigEndian: networkOrder)
+        #expect(throws: (any Error).self) {
+            _ = try Computer(port: port, address: hostOrder)
         }
     }
 
-    // MARK: - AdbSideload
+    // MARK: - RecoveryOperations
 
-    private func makeTestZip(size: Int) throws -> (url: URL, data: Data) {
-        var bytes = Data([0x50, 0x4B, 0x03, 0x04])
-        bytes.append(patternData(max(0, size - 4), seed: 42))
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("sideload-\(UUID().uuidString).zip")
-        try bytes.write(to: url)
-        return (url, bytes)
-    }
-
-    @Test func sideloadStreamsBlocksOutOfOrderWithMonotonicProgress() throws {
-        let size = AdbSideload.blockSize * 2 + 1234
-        let (url, expected) = try makeTestZip(size: size)
-        defer { try? FileManager.default.removeItem(at: url) }
-
+    @Test func rebootReturnsAcknowledgedWhenServiceOpensAndClosesCleanly() throws {
         let adbd = FakeAdbd(auth: .off, services: [
-            "sideload-host:*": { stream in
-                let b0 = AdbSideload.blockSize
-                let b2Size = size - b0 * 2
-
-                try stream.send(Data("00000000".utf8))
-                #expect(try stream.receive(exactly: b0) == expected[0..<b0])
-
-                // Request last block out of order.
-                try stream.send(Data("00000002".utf8))
-                #expect(try stream.receive(exactly: b2Size) == expected[(b0 * 2)..<size])
-
-                // Request middle block.
-                try stream.send(Data("00000001".utf8))
-                #expect(try stream.receive(exactly: b0) == expected[b0..<(b0 * 2)])
-
-                // Repeat block 0; progress must remain monotonic.
-                try stream.send(Data("00000000".utf8))
-                #expect(try stream.receive(exactly: b0) == expected[0..<b0])
-
-                try stream.send(Data(AdbSideload.doneToken.utf8))
-            }
+            "reboot:": { stream in try stream.close() },
+            "reboot:recovery": { stream in try stream.close() },
         ])
         defer { adbd.shutdown() }
 
         let connection = try openConnection(transport: adbd.client)
-        var reports: [(Int64, Int64)] = []
-        try AdbSideload.send(at: url, on: connection) { sent, total in
-            reports.append((sent, total))
-        }
-
-        #expect(reports.first?.0 == 0)
-        #expect(reports.last?.0 == Int64(size))
-        #expect(reports.last?.1 == Int64(size))
-        for i in 1..<reports.count {
-            #expect(reports[i].0 >= reports[i - 1].0)
-        }
+        #expect(try RecoveryRebootTarget.reboot(.system, on: connection) == .acknowledged)
+        #expect(try RecoveryRebootTarget.reboot(.recovery, on: connection) == .acknowledged)
+        #expect(adbd.servicesOpened == ["reboot:", "reboot:recovery"])
     }
 
-    @Test func sideloadThrowsVerificationOrInstallFailedOnFailToken() throws {
-        let (url, _) = try makeTestZip(size: 1024)
-        defer { try? FileManager.default.removeItem(at: url) }
-
-        let adbd = FakeAdbd(auth: .off, services: [
-            "sideload-host:*": { stream in
-                try stream.send(Data(AdbSideload.failToken.utf8))
-            }
-        ])
-        defer { adbd.shutdown() }
-
-        let connection = try openConnection(transport: adbd.client)
-        #expect(throws: AdbSideloadError.verificationOrInstallFailed) {
-            try AdbSideload.send(at: url, on: connection)
-        }
-    }
-
-    @Test func sideloadRejectsNonZipFiles() throws {
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("notazip-\(UUID().uuidString).zip")
-        try Data("NOTAZIP".utf8).write(to: url)
-        defer { try? FileManager.default.removeItem(at: url) }
-
-        #expect(throws: AdbSideloadError.notAZipArchive) {
-            _ = try AdbSideload.inspectPackage(at: url)
-        }
-    }
-
-    @Test func sideloadThrowsNotInSideloadModeWhenRefusedInRecoveryBanner() throws {
-        let (url, _) = try makeTestZip(size: 1024)
-        defer { try? FileManager.default.removeItem(at: url) }
-
+    @Test func rebootReturnsConnectionDroppedWhenTransportClosesBeforeAck() throws {
         let guest = LoopbackGuest { fd in
             guard readAdbMessage(from: fd)?.command == AdbWire.cnxn else { return }
             _ = LoopbackGuest.writeAll(
@@ -338,33 +281,46 @@ struct RecoveryAdbTests {
                     command: AdbWire.cnxn, arg0: AdbWire.version, arg1: 1 << 20,
                     payload: Data("recovery::features=shell_v2\0".utf8)
                 ).encoded())
-            guard let open = readAdbMessage(from: fd), open.command == AdbWire.open else { return }
-            _ = LoopbackGuest.writeAll(
-                fd, AdbMessage(command: AdbWire.close, arg0: 0, arg1: open.arg0).encoded())
+            _ = readAdbMessage(from: fd)
         }
         let fd = try guest.openStream()
         let transport = DescriptorTransport(descriptor: fd)
         defer { transport.shutdown() }
 
         let connection = try openConnection(transport: transport)
-        #expect(throws: AdbSideloadError.notInSideloadMode) {
-            try AdbSideload.send(at: url, on: connection)
-        }
+        #expect(try RecoveryRebootTarget.reboot(.system, on: connection) == .connectionDropped)
     }
 
-    // MARK: - RecoveryOperations
-
-    @Test func rebootOpensExpectedServiceAndToleratesImmediateDisconnect() throws {
+    @Test func powerOffReturnsAcknowledgedWhenShellExitsZero() throws {
         let adbd = FakeAdbd(auth: .off, services: [
-            "reboot:": { stream in try stream.close() },
-            "reboot:recovery": { stream in try stream.close() },
+            "shell,v2,raw:reboot -p": { stream in
+                try stream.send(ShellPacket(id: ShellPacket.exit, data: Data([0])).encoded())
+                try stream.close()
+            }
         ])
         defer { adbd.shutdown() }
 
         let connection = try openConnection(transport: adbd.client)
-        try RecoveryRebootTarget.reboot(.system, on: connection)
-        try RecoveryRebootTarget.reboot(.recovery, on: connection)
-        #expect(adbd.servicesOpened == ["reboot:", "reboot:recovery"])
+        #expect(try RecoveryPowerOff.powerOff(on: connection) == .acknowledged)
+    }
+
+    @Test func powerOffReturnsConnectionDroppedWhenTransportClosesBeforeAck() throws {
+        let guest = LoopbackGuest { fd in
+            guard readAdbMessage(from: fd)?.command == AdbWire.cnxn else { return }
+            _ = LoopbackGuest.writeAll(
+                fd,
+                AdbMessage(
+                    command: AdbWire.cnxn, arg0: AdbWire.version, arg1: 1 << 20,
+                    payload: Data("recovery::features=shell_v2\0".utf8)
+                ).encoded())
+            _ = readAdbMessage(from: fd)
+        }
+        let fd = try guest.openStream()
+        let transport = DescriptorTransport(descriptor: fd)
+        defer { transport.shutdown() }
+
+        let connection = try openConnection(transport: transport)
+        #expect(try RecoveryPowerOff.powerOff(on: connection) == .connectionDropped)
     }
 
     @Test func powerOffDetectsSideloadBannerAndRejectsWithSideloadActive() throws {
@@ -387,13 +343,17 @@ struct RecoveryAdbTests {
         }
     }
 
-    @Test func recoveryLogReportMasksSerialMacAndAdbKey() {
+    @Test func recoveryLogReportSharesStartLogMasking() {
         let system = SystemInfo(
             version: "17", release: "r2", kernel: "Linux 6.18", architecture: "arm64, 4 KiB pages", appVersion: "1.0 (1)")
         let logs = RecoveryGuestLogs(
             commandLine: "console=ttyAMA0 androidboot.serialno=SECRET12345 ro.boot.kernarium.adb_key=QAAAABBBBBCCCCCDDDD",
             lastInstall: "/cache/recovery/last_install",
-            recoveryLog: "wlan0 mac aa:bb:cc:dd:ee:ff user@example.com"
+            recoveryLog: """
+                wlan0 mac aa:bb:cc:dd:ee:ff partial dd:ee:ff reversed ff:ee:dd:cc:bb:aa
+                addr fe80::a8bb:ccff:fedd:eeff%wlan0 iface a8bb:ccff:fedd:eeff
+                part uuid 12345678-1234-4abc-8def-123456789abc
+                """
         )
         let identifiers = GuestIdentifiers(
             serial: "SECRET12345",
@@ -403,12 +363,21 @@ struct RecoveryAdbTests {
             bluetoothSalts: []
         )
         let report = RecoveryLogReport.text(
-            appVersion: "1.0", system: system, sessionRecord: "host serial SECRET12345",
+            appVersion: "1.0", system: system,
+            sessionRecord: "QAAAABBBBB== tail\nhost serial SECRET12345",
             guestLogs: logs, identifiers: identifiers)
         #expect(!report.contains("SECRET12345"))
         #expect(!report.contains("QAAAABBBBBCCCCCDDDD"))
+        #expect(!report.contains("QAAAABBBBB=="))
         #expect(!report.contains("aa:bb:cc:dd:ee:ff"))
+        #expect(!report.contains("dd:ee:ff"))
+        #expect(!report.contains("ff:ee:dd:cc:bb:aa"))
+        #expect(!report.contains("fe80::a8bb:ccff:fedd:eeff"))
+        #expect(!report.contains("a8bb:ccff:fedd:eeff"))
+        #expect(!report.contains("12345678-1234-4abc-8def-123456789abc"))
         #expect(report.contains("<masked>"))
         #expect(report.contains("<address>"))
+        #expect(report.contains("<ipv6>%wlan0"))
+        #expect(report.contains("<uuid>"))
     }
 }

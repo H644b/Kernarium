@@ -515,7 +515,7 @@ struct SettingsKey: View {
         .glassEffect(.regular.interactive(), in: .capsule)
         .accessibilityLabel("Settings")
         .accessibilityHint(
-            recovery ? "Sideload ZIP, ADB, reboot, stats and options" : "Install apps, ADB, stats and options")
+            recovery ? "Reboot, ADB, stats and options" : "Install apps, ADB, stats and options")
     }
 }
 

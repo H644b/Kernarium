@@ -1296,15 +1296,11 @@ final class LiveRuntime: RuntimeDriver {
 
     // MARK: Recovery operations
 
-    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
-        try await operations.sideloadPackage(at: url, update: update)
-    }
-
-    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws {
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws -> RecoveryControlOutcome {
         try await operations.rebootFromRecovery(to: target)
     }
 
-    func powerOffFromRecovery() async throws {
+    func powerOffFromRecovery() async throws -> RecoveryControlOutcome {
         try await operations.powerOffFromRecovery()
     }
 

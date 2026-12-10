@@ -1111,6 +1111,10 @@ final class AppModel {
     var slowStart = SlowStart()
     /// The notice's Stop asked first (`askToStop`): the dialog is up.
     var confirmingStop = false
+    /// How long Recovery reboot or power-off waits for a restart or stop event
+    /// once ADB accepts or drops the command.
+    @ObservationIgnored var recoveryControlWaitLimit: Duration = .seconds(15)
+    @ObservationIgnored var recoveryDropWaitLimit: Duration = .seconds(5)
     /// The preview's frozen boot screen shows the start's own clock, which runs.
     @ObservationIgnored var previewClockRuns = false
     /// What tells the runtime's session record of the boot under way from any
@@ -2144,6 +2148,7 @@ final class AppModel {
     /// `finished` does not run for a cancelled operation.
     func runOperation<Output: Sendable>(
         _ state: BusyState, failure: String,
+        cancellable: Bool = true,
         ending: ((Output) -> BusyWords)? = nil,
         failed: (@MainActor (String) -> Void)? = nil,
         _ work: @escaping @MainActor (@escaping @Sendable (BusyUpdate) -> Void) async throws -> Output,
@@ -2154,7 +2159,9 @@ final class AppModel {
         let epoch = operationEpoch
         operationCancelled = false
         var state = state
-        state.cancel = BusyCancel { [weak self] in self?.cancelOperation() }
+        if cancellable {
+            state.cancel = BusyCancel { [weak self] in self?.cancelOperation() }
+        }
         busy = state
         operation = Task { [weak self] in
             guard let self else { return }
@@ -2590,63 +2597,12 @@ final class AppModel {
 
     // MARK: Recovery operations
 
-    static let sideloadFailure = String(localized: "Package not installed")
     static let recoveryActionFailure = String(localized: "Recovery command failed")
     static let recoveryLogFailure = String(localized: "Recovery log not saved")
 
-    /// Sideloads a `.zip` package into Recovery (`Apply update › Apply from ADB`).
-    func sideloadPicked(_ url: URL, staged: PickedFolder? = nil) {
-        guard busy == nil, case .running(.recovery) = phase,
-              capabilities.offersRecoverySideload(in: .recovery)
-        else {
-            staged?.discard()
-            return
-        }
-        let name = url.lastPathComponent
-        guard url.pathExtension.lowercased() == "zip" else {
-            staged?.discard()
-            busy = ended(
-                title: Self.sideloadFailure,
-                detail: String(localized: "Choose a .zip update package."),
-                failed: true)
-            return
-        }
-        let endAccess = accessPickedFile(url)
-        let size = UInt64(max((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0, 0))
-        let detail = size > 0 ? "\(name) \u{00B7} \(Formats.size(bytes: size))" : name
-        runOperation(
-            BusyState(title: String(localized: "Sideloading package"), detail: detail, progress: 0),
-            failure: Self.sideloadFailure,
-            ending: { (_: Void) in
-                BusyWords(
-                    title: String(localized: "Package sent"),
-                    detail: String(localized: "\(name) was sent to Recovery. Check the Recovery screen for the result."))
-            },
-            { [driver] update in
-                defer {
-                    endAccess()
-                    staged?.discard()
-                }
-                if let driver {
-                    try await driver.sideloadPackage(at: url, update: update)
-                } else {
-                    try await Self.playSideload(update)
-                }
-                update(BusyUpdate(progress: 1, cancellable: false))
-            }
-        )
-    }
-
-    private static func playSideload(_ update: @Sendable (BusyUpdate) -> Void) async throws {
-        for step in 1...16 {
-            try await Task.sleep(for: .milliseconds(90))
-            update(BusyUpdate(progress: Double(step) / 16))
-        }
-    }
-
     /// Reboots Recovery to Android or back into Recovery.
     func rebootRecovery(to target: RecoveryRebootTarget) {
-        guard case .running(.recovery) = phase,
+        guard busy == nil, case .running(.recovery) = phase,
               capabilities.offersRecoveryActions(in: .recovery)
         else { return }
         guard let driver else {
@@ -2654,46 +2610,88 @@ final class AppModel {
             if target == .recovery { bootTracker.noteRecovery() }
             return
         }
-        Task { [weak self] in
-            do {
-                try await driver.rebootFromRecovery(to: target)
-            } catch is CancellationError {
-            } catch {
-                guard let self, case .running(.recovery) = self.phase else { return }
-                self.alert = AppAlert(title: Self.recoveryActionFailure, message: error.localizedDescription)
+        let controlWait = recoveryControlWaitLimit
+        let dropWait = recoveryDropWaitLimit
+        let title = target == .system
+            ? String(localized: "Rebooting to Android")
+            : String(localized: "Rebooting to Recovery")
+        runOperation(
+            BusyState(title: title, detail: String(localized: "Waiting for Recovery\u{2026}"), progress: nil),
+            failure: Self.recoveryActionFailure,
+            ending: { (outcome: RecoveryControlOutcome) in
+                let detail = outcome == .connectionDropped
+                    ? String(localized: "The connection closed before Recovery replied. Check the Recovery screen.")
+                    : String(localized: "Recovery didn\u{2019}t restart in time. Check the Recovery screen.")
+                return BusyWords(title: String(localized: "Result unknown"), detail: detail, style: .warning)
+            },
+            { _ in
+                let outcome = try await driver.rebootFromRecovery(to: target)
+                try await Task.sleep(for: outcome == .connectionDropped ? dropWait : controlWait)
+                return outcome
             }
-        }
+        )
     }
 
     /// Powers off the Recovery session via ADB.
     func powerOffRecovery() {
-        guard case .running(.recovery) = phase,
+        guard busy == nil, case .running(.recovery) = phase,
               capabilities.offersRecoveryActions(in: .recovery)
         else { return }
         guard let driver else {
             powerOff()
             return
         }
-        Task { [weak self] in
-            do {
-                try await driver.powerOffFromRecovery()
-            } catch is CancellationError {
-            } catch {
-                guard let self, case .running(.recovery) = self.phase else { return }
-                self.alert = AppAlert(title: Self.recoveryActionFailure, message: error.localizedDescription)
+        let controlWait = recoveryControlWaitLimit
+        let dropWait = recoveryDropWaitLimit
+        runOperation(
+            BusyState(
+                title: String(localized: "Powering off Recovery"),
+                detail: String(localized: "Waiting for Recovery\u{2026}"),
+                progress: nil),
+            failure: Self.recoveryActionFailure,
+            ending: { (outcome: RecoveryControlOutcome) in
+                let detail = outcome == .connectionDropped
+                    ? String(localized: "The connection closed before Recovery replied. Check the Recovery screen.")
+                    : String(localized: "Recovery didn\u{2019}t power off in time. Check the Recovery screen.")
+                return BusyWords(title: String(localized: "Result unknown"), detail: detail, style: .warning)
+            },
+            { _ in
+                let outcome = try await driver.powerOffFromRecovery()
+                try await Task.sleep(for: outcome == .connectionDropped ? dropWait : controlWait)
+                return outcome
             }
-        }
+        )
     }
 
     /// Force-stops a hung Recovery session immediately.
     func forceStopRecovery() {
-        guard case .running(.recovery) = phase else { return }
+        guard busy == nil, case .running(.recovery) = phase,
+              capabilities.offersRecoveryActions(in: .recovery)
+        else { return }
         sessionSettingsOpen = false
-        if let driver {
-            driver.stopGuest()
-        } else {
+        guard let driver else {
             runEnded(RunEnd(result: -5, stoppedByUser: true), uptimeSeconds: nil)
+            return
         }
+        let wait = recoveryControlWaitLimit
+        runOperation(
+            BusyState(
+                title: String(localized: "Stopping Recovery"),
+                detail: String(localized: "Stopping the virtual machine\u{2026}"),
+                progress: nil),
+            failure: Self.recoveryActionFailure,
+            cancellable: false,
+            ending: { (_: Void) in
+                BusyWords(
+                    title: String(localized: "Result unknown"),
+                    detail: String(localized: "Recovery didn\u{2019}t stop in time."),
+                    style: .warning)
+            },
+            { _ in
+                driver.stopGuest()
+                try await Task.sleep(for: wait)
+            }
+        )
     }
 
     /// Collects masked host and Recovery logs into a text file and shares it.
@@ -2742,6 +2740,7 @@ final class AppModel {
     }
 
     private func currentRecoverySessionRecordText() -> String? {
+        guard let bootRecord else { return nil }
         if let diagnosticsDirectory {
             let file = diagnosticsDirectory.appendingPathComponent(BugReportAttachments.sessionRecord)
             if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
@@ -2749,11 +2748,12 @@ final class AppModel {
                let data = try? Data(contentsOf: file),
                data.count <= SessionRecord.maximumBytes,
                let text = String(data: data, encoding: .utf8),
-               SessionRecord(text: text) != nil {
+               let record = SessionRecord(text: text),
+               bootRecord.accepts(record) {
                 return text
             }
         }
-        guard let record = driver?.currentSessionRecord() else { return nil }
+        guard let record = driver?.currentSessionRecord(), bootRecord.accepts(record) else { return nil }
         if let kernelOutput = record.kernelOutput, !kernelOutput.isEmpty {
             return "\(record.summary)\n\n\(kernelOutput)"
         }

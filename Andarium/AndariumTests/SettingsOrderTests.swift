@@ -22,13 +22,11 @@ struct SettingsOrderTests {
     /// order Settings draws the sections.
     private enum Row: String, CaseIterable {
         case install = "Install APK"
-        case sideload = "Sideload ZIP"
         case files = "Internal storage"
         case recoveryReboot = "Reboot to Android"
         case stats = "CPU"
         case performance = "When hot"
         case developer = "ADB over network"
-        case recoveryDeveloper = "ADB forwarding"
         case diagnostics = "Create bug report"
         case recoveryLog = "Save recovery log"
     }
@@ -216,32 +214,32 @@ struct SettingsOrderTests {
         }
     }
 
-    /// Recovery offers Sideload ZIP, Recovery actions, Stats (without Frame
-    /// rate), Developer (ADB forwarding, defaulting to 127.0.0.1 / USB iproxy
-    /// with opt-in local-network access and security disclosure), and Save
-    /// recovery log, while omitting Install APK, file browser, Performance,
-    /// and Create bug report.
+    /// Recovery offers Recovery actions, Stats (without Frame rate), Developer
+    /// (ADB over network, defaulting to loopback with opt-in local-network
+    /// access), and Save recovery log, while omitting Install APK, file
+    /// browser, Performance, Create bug report, and Send feedback.
     @Test func recoveryOffersRecoverySectionsInOrder() async throws {
         let recoveryModel = model(mode: .recovery)
         let order = try await rows(of: recoveryModel)
         #expect(
-            order == [.sideload, .recoveryReboot, .stats, .recoveryDeveloper, .recoveryLog],
+            order == [.recoveryReboot, .stats, .developer, .recoveryLog],
             "Settings draws \(order)")
         let labels = try await settled(of: recoveryModel).map(\.label)
         #expect(!labels.contains { $0.contains("Frame rate") }, "Recovery omits Frame rate: \(labels)")
-        #expect(!labels.contains { $0.contains("ADB over network") }, "Recovery uses ADB forwarding title: \(labels)")
+        #expect(!labels.contains { $0.contains("Sideload ZIP") }, "Recovery omits Sideload ZIP: \(labels)")
+        #expect(!labels.contains { $0.contains("Send feedback") }, "Recovery omits Send feedback: \(labels)")
 
-        // Switching ADB forwarding on in Recovery defaults to loopback-only (USB iproxy).
+        // Switching ADB over network on in Recovery defaults to loopback-only.
         recoveryModel.setAdbOverNetwork(true)
         let loopbackLabels = try await settled(of: recoveryModel).map(\.label)
         #expect(loopbackLabels.contains { $0.contains("iproxy 5555 5555") }, "\(loopbackLabels)")
         #expect(loopbackLabels.contains { $0.contains("adb connect 127.0.0.1:5555") }, "\(loopbackLabels)")
         #expect(!loopbackLabels.contains { $0.contains("adb connect 192.0.2.23:5555") }, "\(loopbackLabels)")
 
-        // Switching to local network shows the security disclosure and LAN command.
+        // Switching to local network shows the disclosure and LAN command.
         recoveryModel.setRecoveryAdbScope(.allInterfaces)
         let lanLabels = try await settled(of: recoveryModel).map(\.label)
-        #expect(lanLabels.contains { $0.contains("Less secure:") }, "\(lanLabels)")
+        #expect(lanLabels.contains { $0.contains("without confirmation") }, "\(lanLabels)")
         #expect(lanLabels.contains { $0.contains("adb connect 192.0.2.23:5555") }, "\(lanLabels)")
     }
 

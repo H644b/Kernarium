@@ -439,28 +439,29 @@ final class StubDriver: RuntimeDriver {
         connectedComputers = 0
     }
     /// Recovery operations as the stub plays them.
-    var sideloadError: Error?
-    private(set) var sideloadURLs: [URL] = []
     var rebootError: Error?
+    var rebootOutcome: RecoveryControlOutcome = .acknowledged
+    var onReboot: (@MainActor (RecoveryRebootTarget) async throws -> RecoveryControlOutcome)?
     private(set) var recoveryReboots: [RecoveryRebootTarget] = []
     var powerOffError: Error?
+    var powerOffOutcome: RecoveryControlOutcome = .acknowledged
+    var onPowerOff: (@MainActor () async throws -> RecoveryControlOutcome)?
     private(set) var recoveryPowerOffs = 0
     var recoveryLogs = RecoveryGuestLogs(
         commandLine: "console=ttyAMA0 androidboot.slot_suffix=_a",
         lastInstall: "/cache/recovery/last_install",
         recoveryLog: "[   1.00] recovery starting")
-    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
-        sideloadURLs.append(url)
-        if let sideloadError { throw sideloadError }
-        update(BusyUpdate(progress: 1))
-    }
-    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws {
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws -> RecoveryControlOutcome {
         recoveryReboots.append(target)
+        if let onReboot { return try await onReboot(target) }
         if let rebootError { throw rebootError }
+        return rebootOutcome
     }
-    func powerOffFromRecovery() async throws {
+    func powerOffFromRecovery() async throws -> RecoveryControlOutcome {
         recoveryPowerOffs += 1
+        if let onPowerOff { return try await onPowerOff() }
         if let powerOffError { throw powerOffError }
+        return powerOffOutcome
     }
     func recoveryGuestLogs() async -> RecoveryGuestLogs {
         recoveryLogs

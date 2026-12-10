@@ -97,14 +97,14 @@ struct GuestRecoveryTests {
     @Test func aRecoverySessionHasWhatTheLaunchsRecoveryHas() {
         // What the session offers is read from the phase alone, so the guest's
         // own recovery has the same shape: ADB over network and recovery
-        // sideload/actions/logs are offered, while bug report and Install APK
-        // remain off.
+        // actions/logs are offered, while bug report and Install APK remain off.
         let model = model()
         model.phase = .booting(.restart)
         consoleShowsRecovery(model)
         model.finishBoot(.restart)
         #expect(model.adbOverNetworkAvailable)
-        #expect(model.capabilities.offersRecoverySideload(in: .recovery))
+        #expect(model.capabilities.offersRecoveryActions(in: .recovery))
+        #expect(model.capabilities.offersRecoveryLog(in: .recovery))
         #expect(!model.canCreateBugReport)
         #expect(!model.capabilities.offersApkInstall(in: .recovery))
     }

@@ -21,8 +21,43 @@ struct SessionSettingsSheet: View {
     /// The command whose copy button was pressed last, until its feedback ends.
     @State private var copied: String?
     @State private var copyReset: Task<Void, Never>?
+    private enum RecoveryAction: Equatable {
+        case rebootSystem, rebootRecovery, powerOff, forceStop
+
+        var dialogTitle: String {
+            switch self {
+            case .rebootSystem: String(localized: "Reboot to Android?")
+            case .rebootRecovery: String(localized: "Reboot to Recovery?")
+            case .powerOff: String(localized: "Power off Recovery?")
+            case .forceStop: String(localized: "Force stop Recovery?")
+            }
+        }
+
+        var buttonTitle: String {
+            switch self {
+            case .rebootSystem: String(localized: "Reboot to Android")
+            case .rebootRecovery: String(localized: "Reboot to Recovery")
+            case .powerOff: String(localized: "Power off")
+            case .forceStop: String(localized: "Force stop")
+            }
+        }
+
+        var role: ButtonRole? {
+            self == .forceStop ? .destructive : nil
+        }
+
+        var message: String {
+            switch self {
+            case .rebootSystem, .rebootRecovery, .powerOff:
+                String(localized: "An update in progress will be interrupted.")
+            case .forceStop:
+                String(localized: "Stops the virtual machine at once. An update in progress will be interrupted.")
+            }
+        }
+    }
+
     @State private var confirmingStop = false
-    @State private var confirmingForceStop = false
+    @State private var confirmingRecoveryAction: RecoveryAction?
     @State private var filesBarInset: CGFloat = 0
     @State private var filesBarHeight: CGFloat = 0
     @State private var detent: PresentationDetent
@@ -41,7 +76,6 @@ struct SessionSettingsSheet: View {
             ScrollViewReader { proxy in
                 List {
                     if offersInstall { apps }
-                    if offersRecoverySideload { recoveryUpdate }
                     if offersRecoveryActions { recoveryControls }
                     if normalSession, model.capabilities.guestFiles, model.fileBrowser != nil { files }
                     if model.capabilities.statistics { stats(session) }
@@ -56,7 +90,7 @@ struct SessionSettingsSheet: View {
                         adbOverNetwork(session)
                     }
                     if normalSession, model.capabilities.bugReport { diagnostics }
-                    if recoverySession, offersRecoveryDiagnostics { recoveryDiagnostics }
+                    if offersRecoveryLog { recoveryDiagnostics }
                     if normalSession, model.capabilities.screenReader { accessibility(session) }
                     background
                 }
@@ -136,14 +170,26 @@ struct SessionSettingsSheet: View {
             }
             Button("Keep Going", role: .cancel) {}
         }
-        .confirmationDialog("Force stop Recovery?", isPresented: $confirmingForceStop, titleVisibility: .visible) {
-            Button("Force Stop", role: .destructive) {
+        .confirmationDialog(
+            confirmingRecoveryAction?.dialogTitle ?? "",
+            isPresented: Binding(
+                get: { confirmingRecoveryAction != nil },
+                set: { if !$0 { confirmingRecoveryAction = nil } }),
+            titleVisibility: .visible,
+            presenting: confirmingRecoveryAction
+        ) { action in
+            Button(action.buttonTitle, role: action.role) {
                 dismiss()
-                model.forceStopRecovery()
+                switch action {
+                case .rebootSystem: model.rebootRecovery(to: .system)
+                case .rebootRecovery: model.rebootRecovery(to: .recovery)
+                case .powerOff: model.powerOffRecovery()
+                case .forceStop: model.forceStopRecovery()
+                }
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Stops the virtual machine at once. An update that is writing to disk may be left unfinished.")
+        } message: { action in
+            Text(action.message)
         }
         // A browser wants the room.
         .onChange(of: model.fileBrowser?.browsing) { _, browsing in
@@ -158,18 +204,14 @@ struct SessionSettingsSheet: View {
         .presentationBackground(Color(.systemGroupedBackground))
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         // The picker takes a copy of the file (`CopyDocumentPicker`).
-        .documentCopyPicker(isPresented: $importing, types: recoverySession ? [.zip] : InstallRefusal.pickerTypes) { result in
+        .documentCopyPicker(isPresented: $importing, types: InstallRefusal.pickerTypes) { result in
             switch result {
             case .success(let picked):
                 guard let url = picked.urls.first else { return }
-                if recoverySession {
-                    model.sideloadPicked(url, staged: picked.folder)
-                } else {
-                    model.installPicked(url, staged: picked.folder)
-                }
+                model.installPicked(url, staged: picked.folder)
                 dismiss()
             case .failure(let error):
-                model.documentPickerFailed(error, title: recoverySession ? AppModel.sideloadFailure : AppModel.installFailure)
+                model.documentPickerFailed(error, title: AppModel.installFailure)
             }
         }
     }
@@ -205,11 +247,6 @@ struct SessionSettingsSheet: View {
         return model.capabilities.offersApkInstall(in: mode)
     }
 
-    private var offersRecoverySideload: Bool {
-        guard case .running(let mode) = model.phase else { return false }
-        return model.capabilities.offersRecoverySideload(in: mode)
-    }
-
     private var offersRecoveryActions: Bool {
         guard case .running(let mode) = model.phase else { return false }
         return model.capabilities.offersRecoveryActions(in: mode)
@@ -218,10 +255,6 @@ struct SessionSettingsSheet: View {
     private var offersRecoveryLog: Bool {
         guard case .running(let mode) = model.phase else { return false }
         return model.capabilities.offersRecoveryLog(in: mode)
-    }
-
-    private var offersRecoveryDiagnostics: Bool {
-        offersRecoveryLog || model.offersSendFeedback
     }
 
     // MARK: Background
@@ -349,38 +382,10 @@ struct SessionSettingsSheet: View {
 
     // MARK: Recovery
 
-    private var recoveryUpdate: some View {
-        Section {
-            Button {
-                importing = true
-            } label: {
-                HStack(spacing: 12) {
-                    IconTile(symbol: "arrow.down.doc.fill")
-                    Text("Sideload ZIP\u{2026}")
-                        .foregroundStyle(Color.accentColor)
-                        .layoutPriority(1)
-                    Spacer(minLength: 0)
-                    Text("From Files")
-                        .font(.subheadline)
-                        .foregroundStyle(Color(.secondaryLabel))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-            .accessibilityIdentifier("settings-sideload-zip")
-        } header: {
-            Text("Update")
-        } footer: {
-            Text("Choose Apply update \u{203A} Apply from ADB on the Recovery screen first. The system image is read-only; packages can modify user data only.")
-        }
-        .id("recoveryUpdate")
-    }
-
     private var recoveryControls: some View {
         Section("Recovery") {
             Button {
-                dismiss()
-                model.rebootRecovery(to: .system)
+                confirmingRecoveryAction = .rebootSystem
             } label: {
                 HStack(spacing: 12) {
                     IconTile(symbol: "arrow.clockwise")
@@ -392,8 +397,7 @@ struct SessionSettingsSheet: View {
             .accessibilityIdentifier("settings-recovery-reboot-system")
 
             Button {
-                dismiss()
-                model.rebootRecovery(to: .recovery)
+                confirmingRecoveryAction = .rebootRecovery
             } label: {
                 HStack(spacing: 12) {
                     IconTile(symbol: "arrow.counterclockwise", color: .orange)
@@ -405,8 +409,7 @@ struct SessionSettingsSheet: View {
             .accessibilityIdentifier("settings-recovery-reboot-recovery")
 
             Button {
-                dismiss()
-                model.powerOffRecovery()
+                confirmingRecoveryAction = .powerOff
             } label: {
                 HStack(spacing: 12) {
                     IconTile(symbol: "power", color: .secondary)
@@ -418,7 +421,7 @@ struct SessionSettingsSheet: View {
             .accessibilityIdentifier("settings-recovery-power-off")
 
             Button(role: .destructive) {
-                confirmingForceStop = true
+                confirmingRecoveryAction = .forceStop
             } label: {
                 HStack(spacing: 12) {
                     IconTile(symbol: "xmark.octagon.fill", color: .red)
@@ -434,23 +437,18 @@ struct SessionSettingsSheet: View {
 
     private var recoveryDiagnostics: some View {
         Section("Diagnostics") {
-            #if FEEDBACK_MAIL
-            if model.feedbackAddress != nil { SendFeedbackEntrance() }
-            #endif
-            if offersRecoveryLog {
-                Button {
-                    dismiss()
-                    model.saveRecoveryLog()
-                } label: {
-                    HStack(spacing: 12) {
-                        IconTile(symbol: "doc.text.magnifyingglass")
-                        Text("Save recovery log\u{2026}")
-                            .foregroundStyle(Color.accentColor)
-                        Spacer()
-                    }
+            Button {
+                dismiss()
+                model.saveRecoveryLog()
+            } label: {
+                HStack(spacing: 12) {
+                    IconTile(symbol: "doc.text.magnifyingglass")
+                    Text("Save recovery log\u{2026}")
+                        .foregroundStyle(Color.accentColor)
+                    Spacer()
                 }
-                .accessibilityIdentifier("settings-save-recovery-log")
             }
+            .accessibilityIdentifier("settings-save-recovery-log")
         }
         .id("diagnostics")
     }
@@ -510,7 +508,7 @@ struct SessionSettingsSheet: View {
             Toggle(isOn: Binding(get: { session.adb }, set: { model.setAdbOverNetwork($0) })) {
                 HStack(spacing: 12) {
                     IconTile(symbol: "terminal.fill", color: session.adb ? .accentColor : .gray)
-                    Text(recoverySession ? "ADB forwarding" : "ADB over network")
+                    Text("ADB over network")
                 }
             }
             .disabled(!session.adb && !model.adbOverNetworkAvailable)
@@ -518,8 +516,8 @@ struct SessionSettingsSheet: View {
                 Picker("Access", selection: Binding(
                     get: { session.recoveryAdbScope },
                     set: { model.setRecoveryAdbScope($0) })) {
-                    Text("USB (iproxy) & this device").tag(AdbBindScope.loopbackOnly)
-                    Text("Local network (less secure)").tag(AdbBindScope.allInterfaces)
+                    Text("USB and this device").tag(AdbBindScope.loopbackOnly)
+                    Text("Local network").tag(AdbBindScope.allInterfaces)
                 }
                 .accessibilityIdentifier("settings-recovery-adb-scope")
             }
@@ -530,7 +528,7 @@ struct SessionSettingsSheet: View {
                         heading: "Over USB from a computer, run:")
                     connectCommand(
                         "adb connect 127.0.0.1:\(AdbNetworkBridge.defaultPort)",
-                        heading: "Then connect (or run on this device):")
+                        heading: "Then connect, or run on this device:")
                 } else {
                     if let address = session.adbAddress {
                         connectCommand(
@@ -555,9 +553,9 @@ struct SessionSettingsSheet: View {
                 Text(problem).foregroundStyle(.red)
             } else if recoverySession {
                 if session.recoveryAdbScope == .loopbackOnly {
-                    Text("Listens on 127.0.0.1 only. Connect over USB with iproxy, or from an app on this device. Turns off when Recovery restarts or stops.")
+                    Text("Accepts connections over USB or from this device only. Turns off when Recovery restarts or stops.")
                 } else {
-                    Text("Less secure: any device on the same network can connect to Recovery without an on-screen confirmation prompt. Use USB (iproxy) instead on untrusted networks. Turns off when Recovery restarts or stops.")
+                    Text("Any device on your network can connect without confirmation. Turns off when Recovery restarts or stops.")
                         .foregroundStyle(.orange)
                 }
             } else if session.adb {

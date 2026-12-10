@@ -84,48 +84,58 @@ struct RecoverySettingsTests {
         #expect(model.session.adbAddress == nil)
     }
 
-    @Test func sideloadPickedRejectsNonZipAndStreamsValidZipToDriver() async throws {
+    @Test func recoveryControlsSerializeAndWaitForRestartOrStop() async throws {
         let (model, maybeDriver) = makeModel()
         let driver = try #require(maybeDriver)
+        model.recoveryControlWaitLimit = .milliseconds(80)
+        model.recoveryDropWaitLimit = .milliseconds(80)
 
-        let txt = FileManager.default.temporaryDirectory
-            .appendingPathComponent("bad-\(UUID().uuidString).txt")
-        try Data("not a zip".utf8).write(to: txt)
-        defer { try? FileManager.default.removeItem(at: txt) }
+        var rebootGate: CheckedContinuation<RecoveryControlOutcome, Error>?
+        driver.onReboot = { _ in
+            try await withCheckedThrowingContinuation { rebootGate = $0 }
+        }
 
-        model.sideloadPicked(txt)
-        #expect(model.busy?.title == AppModel.sideloadFailure)
-        #expect(driver.sideloadURLs.isEmpty)
-        model.busy = nil
-
-        let zip = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ota-\(UUID().uuidString).zip")
-        try Data([0x50, 0x4B, 0x03, 0x04, 0x00]).write(to: zip)
-        defer { try? FileManager.default.removeItem(at: zip) }
-
-        model.sideloadPicked(zip)
-        #expect(await eventually { model.busy?.result != nil })
-        #expect(driver.sideloadURLs == [zip])
-        #expect(model.busy?.title == "Package sent")
-    }
-
-    @Test func recoveryActionsDriveDriverAndPreview() async throws {
-        let (model, maybeDriver) = makeModel()
-        let driver = try #require(maybeDriver)
-
+        // Start a reboot; while busy is up, other Recovery actions are ignored.
         model.rebootRecovery(to: .system)
-        #expect(await eventually { driver.recoveryReboots == [.system] })
+        #expect(model.busy?.title == "Rebooting to Android")
+        model.rebootRecovery(to: .recovery)
+        model.powerOffRecovery()
+        model.forceStopRecovery()
+        model.saveRecoveryLog()
+        #expect(await eventually { rebootGate != nil })
+        #expect(driver.recoveryReboots == [.system])
+        #expect(driver.recoveryPowerOffs == 0)
+        #expect(driver.guestStops == 0)
 
+        // When the driver acknowledges and the restart event arrives, busy clears.
+        rebootGate?.resume(returning: .acknowledged)
+        rebootGate = nil
+        model.restart()
+        #expect(model.busy == nil)
+        #expect(model.alert == nil)
+        model.finishBoot(.recovery)
+
+        // A connection drop followed by restart also ends cleanly with no warning.
+        driver.onReboot = nil
+        driver.rebootOutcome = .connectionDropped
         model.rebootRecovery(to: .recovery)
         #expect(await eventually { driver.recoveryReboots == [.system, .recovery] })
+        model.restart()
+        #expect(model.busy == nil)
+        #expect(model.alert == nil)
+        model.finishBoot(.recovery)
 
-        model.powerOffRecovery()
-        #expect(await eventually { driver.recoveryPowerOffs == 1 })
-
+        // Force stop runs non-cancellable through busy and clears on runEnded.
         model.sessionSettingsOpen = true
         model.forceStopRecovery()
         #expect(!model.sessionSettingsOpen)
+        #expect(model.busy?.title == "Stopping Recovery")
+        #expect(model.busy?.cancel == nil)
+        model.powerOffRecovery()
         #expect(driver.guestStops == 1)
+        #expect(driver.recoveryPowerOffs == 0)
+        model.runEnded(RunEnd(result: -5, stoppedByUser: true), uptimeSeconds: nil)
+        #expect(model.busy == nil)
 
         // Preview mode (no driver) handles actions directly on the model.
         let (preview, _) = makeModel(withDriver: false)
@@ -139,17 +149,99 @@ struct RecoverySettingsTests {
         #expect(preview.phase == .home)
     }
 
-    @Test func saveRecoveryLogWritesReportAndPresentsShareSheet() async throws {
+    @Test func droppedOrUnansweredControlReportsUnknownAndSuppressesLateFailureAcrossBoot() async throws {
+        let (model, maybeDriver) = makeModel()
+        let driver = try #require(maybeDriver)
+        model.recoveryControlWaitLimit = .milliseconds(50)
+        model.recoveryDropWaitLimit = .milliseconds(50)
+
+        // Connection dropped with no restart reports Result unknown (.warning).
+        driver.rebootOutcome = .connectionDropped
+        model.rebootRecovery(to: .system)
+        #expect(await eventually { model.busy?.result != nil })
+        #expect(model.busy?.title == "Result unknown")
+        #expect(model.busy?.result?.style == .warning)
+        model.busy = nil
+
+        // Acknowledged power off that never stops reports Result unknown (.warning).
+        driver.powerOffOutcome = .acknowledged
+        model.powerOffRecovery()
+        #expect(await eventually { model.busy?.result != nil })
+        #expect(model.busy?.title == "Result unknown")
+        #expect(model.busy?.result?.style == .warning)
+        model.busy = nil
+
+        // Failure tied to an earlier boot must not alert in a later Recovery boot.
+        var lateGate: CheckedContinuation<RecoveryControlOutcome, Error>?
+        driver.onReboot = { _ in
+            try await withCheckedThrowingContinuation { lateGate = $0 }
+        }
+        model.rebootRecovery(to: .recovery)
+        #expect(await eventually { lateGate != nil })
+        model.restart()
+        model.finishBoot(.recovery)
+        lateGate?.resume(throwing: AdbFailure(message: "stale failure"))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(model.alert == nil)
+        #expect(model.busy == nil)
+    }
+
+    @Test func saveRecoveryLogOnlyReadsSessionRecordAcceptedForCurrentBoot() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("recovery-log-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
         let (model, _) = makeModel()
-        var sharedURL: URL?
+        model.diagnosticsDirectory = dir
+        let recordURL = dir.appendingPathComponent(BugReportAttachments.sessionRecord)
+        let pid = ProcessInfo.processInfo.processIdentifier
+
+        // Stale ended record on disk must not be attached.
+        let endedText = """
+            pid=\(pid)
+            started=1700000000
+            restarts=0
+            end=0
+            ---
+            stale boot line
+            """
+        try Data(endedText.utf8).write(to: recordURL)
+
+        var firstURL: URL?
         model.presentShare = { url, finished in
-            sharedURL = url
+            firstURL = url
+            let body = try? String(contentsOf: url, encoding: .utf8)
+            #expect(body?.contains("stale boot line") == false)
+            #expect(body?.contains("== Host Session Record ==") == false)
             finished()
             return true
         }
         model.saveRecoveryLog()
-        #expect(await eventually { sharedURL != nil })
-        #expect(sharedURL?.lastPathComponent.hasPrefix("recovery-log-") == true)
+        #expect(await eventually { firstURL != nil })
+
+        // Running record matching this process and boot restarts IS included.
+        let currentText = """
+            pid=\(pid)
+            started=1700000100
+            restarts=0
+            end=running
+            ---
+            current recovery line
+            """
+        try Data(currentText.utf8).write(to: recordURL)
+
+        var secondURL: URL?
+        model.presentShare = { url, finished in
+            secondURL = url
+            let body = try? String(contentsOf: url, encoding: .utf8)
+            #expect(body?.contains("== Host Session Record ==") == true)
+            #expect(body?.contains("current recovery line") == true)
+            finished()
+            return true
+        }
+        model.saveRecoveryLog()
+        #expect(await eventually { secondURL != nil })
     }
 
     @Test func recoverySideKeysLayoutsExposeSettingsWithoutBackOrHome() async throws {

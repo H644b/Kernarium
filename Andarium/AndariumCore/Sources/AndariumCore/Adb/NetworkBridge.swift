@@ -85,6 +85,7 @@ public final class AdbNetworkBridge: @unchecked Sendable {
     /// Names the current accept loop, so that a loop that ended long ago
     /// cannot mark a newer one as ended.
     private var generation = 0
+    private var boundAddressValue: UInt32 = INADDR_ANY
     private var boundPort: UInt16 = 0
     /// The write end of the current loop's wake pipe. While it is open the
     /// loop's read end is too: both are closed in one locked section.
@@ -153,6 +154,9 @@ public final class AdbNetworkBridge: @unchecked Sendable {
         lock.withLock { bindScope = scope }
     }
 
+    /// The IPv4 address (in host byte order) that the current listener bound to.
+    var boundAddress: UInt32 { lock.withLock { boundAddressValue } }
+
     /// The listener is open: started, not stopped, and not ended by a
     /// failure of its own. A listener that failed before accepting anyone
     /// still counts while its loss waits out the pause (`reopenDelay`) before
@@ -189,9 +193,9 @@ public final class AdbNetworkBridge: @unchecked Sendable {
             // SIGPIPE, whatever the process does with that signal.
             _ = fcntl(pipeEnds[1], F_SETFL, fcntl(pipeEnds[1], F_GETFL) | O_NONBLOCK)
             _ = fcntl(pipeEnds[1], F_SETNOSIGPIPE, 1)
-            let bound: UInt16
+            let endpoint: (address: UInt32, port: UInt16)
             do {
-                bound = try Self.localPort(of: listener)
+                endpoint = try Self.localEndpoint(of: listener)
             } catch {
                 Darwin.close(listener)
                 Darwin.close(wakeReader)
@@ -204,7 +208,8 @@ public final class AdbNetworkBridge: @unchecked Sendable {
             // not wanted any more.
             reportPending = false
             lock.broadcast()
-            boundPort = bound
+            boundAddressValue = endpoint.address
+            boundPort = endpoint.port
             wakeWriter = pipeEnds[1]
             generation += 1
             let mine = generation
@@ -217,7 +222,7 @@ public final class AdbNetworkBridge: @unchecked Sendable {
                 listenerReturned(generation: mine, wakeReader: wakeReader, outcome: outcome)
                 finished.signal()
             }
-            return bound
+            return endpoint.port
         }
     }
 
@@ -294,14 +299,14 @@ public final class AdbNetworkBridge: @unchecked Sendable {
         return fd
     }
 
-    private static func localPort(of fd: Int32) throws -> UInt16 {
+    private static func localEndpoint(of fd: Int32) throws -> (address: UInt32, port: UInt16) {
         var address = sockaddr_in()
         var length = socklen_t(MemoryLayout<sockaddr_in>.size)
         let result = withUnsafeMutablePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
         }
         guard result == 0 else { throw AdbError.io(errno) }
-        return UInt16(bigEndian: address.sin_port)
+        return (UInt32(bigEndian: address.sin_addr.s_addr), UInt16(bigEndian: address.sin_port))
     }
 
     /// How an accept loop ended: whether it took any connection, and the

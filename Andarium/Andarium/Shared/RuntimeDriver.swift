@@ -332,12 +332,10 @@ protocol RuntimeDriver: AnyObject, OldAppsSource, AndroidAppsSource {
     /// The guest's shell, for the short questions about the Magisk app; nil
     /// when there is none to ask.
     var guestShell: (any GuestShell)? { get }
-    /// Streams a `.zip` package to Recovery's `minadbd` (`Apply from ADB`).
-    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws
     /// Asks Recovery to reboot to Android or back into Recovery.
-    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws -> RecoveryControlOutcome
     /// Asks Recovery to power off via ADB shell.
-    func powerOffFromRecovery() async throws
+    func powerOffFromRecovery() async throws -> RecoveryControlOutcome
     /// Reads Recovery's diagnostic logs over ADB shell when available.
     func recoveryGuestLogs() async -> RecoveryGuestLogs
 }
@@ -364,11 +362,8 @@ extension RuntimeDriver {
     func startAdbOverNetwork(authenticateWithHostKey: Bool) throws {
         try startAdbOverNetwork(authenticateWithHostKey: authenticateWithHostKey, loopbackOnly: false)
     }
-    func sideloadPackage(at url: URL, update: @escaping @Sendable (BusyUpdate) -> Void) async throws {
-        throw CancellationError()
-    }
-    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws { throw CancellationError() }
-    func powerOffFromRecovery() async throws { throw CancellationError() }
+    func rebootFromRecovery(to target: RecoveryRebootTarget) async throws -> RecoveryControlOutcome { .acknowledged }
+    func powerOffFromRecovery() async throws -> RecoveryControlOutcome { .acknowledged }
     func recoveryGuestLogs() async -> RecoveryGuestLogs { RecoveryGuestLogs() }
     /// A driver with no release to read has no root to offer.
     var rootRelease: RootRelease? { nil }

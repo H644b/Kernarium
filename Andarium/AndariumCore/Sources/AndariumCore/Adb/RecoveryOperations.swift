@@ -2,6 +2,14 @@
 
 import Foundation
 
+/// What the ADB exchange observed for a Recovery reboot or power-off request.
+public enum RecoveryControlOutcome: Equatable, Sendable {
+    /// Recovery acknowledged the command and closed the stream cleanly.
+    case acknowledged
+    /// The connection dropped after the command was sent, before a clean reply.
+    case connectionDropped
+}
+
 /// Where Recovery is asked to reboot.
 public enum RecoveryRebootTarget: String, Equatable, Sendable {
     /// Normal Android (`"reboot:"`).
@@ -10,27 +18,31 @@ public enum RecoveryRebootTarget: String, Equatable, Sendable {
     case recovery = "reboot:recovery"
 
     /// Opens the ADB reboot service; works in both Recovery's `adbd` and
-    /// `minadbd` (sideload mode). If the daemon drops the stream immediately
-    /// after accepting `OPEN`, the reboot is already under way.
-    public static func reboot(_ target: RecoveryRebootTarget, on connection: AdbConnection) throws {
+    /// `minadbd` (sideload mode). Reports whether the daemon answered cleanly or
+    /// dropped the connection after the request was written.
+    @discardableResult
+    public static func reboot(_ target: RecoveryRebootTarget, on connection: AdbConnection) throws -> RecoveryControlOutcome {
         var requestSent = false
         do {
             let stream = try connection.open(target.rawValue, outputLimit: 4096) {
                 requestSent = true
             }
-            _ = try? stream.readToEnd(limit: 4096)
+            _ = try stream.readToEnd(limit: 4096)
             stream.close()
+            return .acknowledged
         } catch let error as AdbError {
-            if requestSent {
-                switch error {
-                case .guestGone, .streamClosed, .io(ECONNRESET), .io(EPIPE):
-                    return
-                default:
-                    break
-                }
+            if requestSent, isDisconnect(error) {
+                return .connectionDropped
             }
             throw error
         }
+    }
+}
+
+private func isDisconnect(_ error: AdbError) -> Bool {
+    switch error {
+    case .guestGone, .streamClosed, .io(ECONNRESET), .io(EPIPE): true
+    default: false
     }
 }
 
@@ -45,22 +57,26 @@ public enum RecoveryOperationError: Error, Equatable, Sendable {
 public enum RecoveryPowerOff {
     public static let command = "reboot -p"
 
-    public static func powerOff(on connection: AdbConnection) throws {
+    @discardableResult
+    public static func powerOff(on connection: AdbConnection) throws -> RecoveryControlOutcome {
         if connection.banner.text.hasPrefix("sideload") {
             throw RecoveryOperationError.sideloadActive
         }
+        var requestSent = false
         do {
-            let result = try connection.runShell(command, limit: 16_384)
+            let result = try connection.runShell(command, limit: 16_384, sent: { requestSent = true })
             if let code = result.exitCode, code != 0 {
                 throw AdbError.remote(result.text)
             }
+            return .acknowledged
         } catch let error as AdbError {
             switch error {
             case .serviceRefused where connection.banner.text.hasPrefix("sideload"):
                 throw RecoveryOperationError.sideloadActive
-            case .guestGone, .streamClosed:
-                return
             default:
+                if requestSent, isDisconnect(error) {
+                    return .connectionDropped
+                }
                 throw error
             }
         }
@@ -130,12 +146,26 @@ public enum RecoveryLogReport {
             """
         ]
 
+        let commandLine = guestLogs.commandLine.map {
+            GuestLogMasking.masked($0, containers: containers, identifiers: identifiers)
+        }
+        let lastInstall = guestLogs.lastInstall.map {
+            GuestLogMasking.masked($0, containers: containers, identifiers: identifiers)
+        }
+        let recoveryLog = guestLogs.recoveryLog.map {
+            GuestLogMasking.masked($0, containers: containers, identifiers: identifiers)
+        }
+        let maskedRecord = sessionRecord.map {
+            GuestLogMasking.masked(
+                $0.trimmingCharacters(in: .newlines), containers: containers, identifiers: identifiers)
+        }
+
         sections.append("""
             == Kernel Command Line ==
-            \(guestLogs.commandLine ?? "(unavailable over adb shell)")
+            \(commandLine ?? "(unavailable over adb shell)")
             """)
 
-        if let lastInstall = guestLogs.lastInstall {
+        if let lastInstall {
             sections.append("""
                 == /tmp/last_install ==
                 \(lastInstall)
@@ -144,65 +174,22 @@ public enum RecoveryLogReport {
 
         sections.append("""
             == /tmp/recovery.log ==
-            \(guestLogs.recoveryLog ?? "(unavailable — Recovery may be in Apply from ADB mode)")
+            \(recoveryLog ?? "(unavailable — Recovery may be in Apply from ADB mode)")
             """)
 
-        if let sessionRecord, !sessionRecord.isEmpty {
+        if let maskedRecord, !maskedRecord.isEmpty {
             sections.append("""
                 == Host Session Record ==
-                \(sessionRecord.trimmingCharacters(in: .newlines))
+                \(maskedRecord)
                 """)
         }
 
-        let joined = sections.joined(separator: "\n\n") + "\n"
-        return masked(joined, containers: containers, identifiers: identifiers)
+        return sections.joined(separator: "\n\n") + "\n"
     }
 
     public static func masked(
         _ text: String, containers: [String] = [], identifiers: GuestIdentifiers = .none
     ) -> String {
-        var result = text
-        for (pattern, template) in [
-            (#"(adb_key=)\S*"#, "$1<masked>"),
-            (#"(adb_key\]: \[)[^\]]*"#, "$1<masked>"),
-            (#"(serialno=)\S*"#, "$1<masked>"),
-            (#"(serialno\]: \[)[^\]]*"#, "$1<masked>"),
-            (#"(timezone=)\S*"#, "$1<time zone>"),
-            (#"(timezone\]: \[)[^\]]*"#, "$1<time zone>"),
-        ] {
-            result = result.replacingOccurrences(of: pattern, with: template, options: .regularExpression)
-        }
-        if let key = identifiers.adbKey, key.utf8.count >= 8 {
-            result = result.replacingOccurrences(of: key, with: "<masked>")
-        }
-        if let serial = identifiers.serial, serial.utf8.count >= 4 {
-            let escaped = NSRegularExpression.escapedPattern(for: serial)
-            result = result.replacingOccurrences(
-                of: "(?<![A-Za-z0-9])\(escaped)(?![A-Za-z0-9])", with: "<masked>", options: .regularExpression)
-        }
-        for zone in identifiers.timeZones where zone.contains("/") {
-            let escaped = NSRegularExpression.escapedPattern(for: zone)
-            result = result.replacingOccurrences(
-                of: "(?<![A-Za-z0-9_/+-])\(escaped)(?![A-Za-z0-9_/+-])", with: "<time zone>",
-                options: .regularExpression)
-        }
-        for address in identifiers.hardwareAddresses where address.count == 6 {
-            let hex = address.map { String(format: "%02x", $0) }
-            for separator in [":", "-", ""] {
-                let literal = NSRegularExpression.escapedPattern(for: hex.joined(separator: separator))
-                result = result.replacingOccurrences(
-                    of: "(?<![0-9A-Fa-f])\(literal)(?![0-9A-Fa-f])", with: "<address>",
-                    options: [.regularExpression, .caseInsensitive])
-            }
-        }
-        for salt in identifiers.bluetoothSalts where salt.utf8.count >= 32 {
-            result = result.replacingOccurrences(of: salt, with: "<masked>", options: .caseInsensitive)
-        }
-        result = result.replacingOccurrences(
-            of: #"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b"#, with: "<address>", options: .regularExpression)
-        result = DiagnosticRedaction.redact(result, containers: containers)
-        return result.replacingOccurrences(
-            of: "(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Za-z])",
-            with: "<uuid>", options: .regularExpression)
+        GuestLogMasking.masked(text, containers: containers, identifiers: identifiers)
     }
 }
